@@ -96,7 +96,12 @@ class RedeemAccessibilityService : AccessibilityService() {
             "加载中", "请稍候", "刷新", "完成",
             "再次兑换", "继续兑换", "再兑一次", "立即兑换", "确认兑换", "马上兑换",
             "立即领取", "立即兑换领取", "兑换", "领取", "提交",
-            "兑换码", "请输入兑换码", "点击输入", "输入兑换码", "填写兑换码"
+            "兑换码", "请输入兑换码", "点击输入", "输入兑换码", "填写兑换码",
+            // 支付宝首页 / 搜索页 / 小程序框架的页面骨架文字（页面被切走时会被当成“新提示”，绝不能记成兑换结果）
+            "首页", "理财", "视频", "消息", "我的", "搜索框", "更多操作", "全部", "综合",
+            "天天秒杀", "生活号", "服务", "关注", "推荐", "扫一扫", "收付款", "卡包", "出行",
+            "口碑", "余额宝", "市民中心", "蚂蚁森林", "蚂蚁庄园", "朋友", "账单", "收藏",
+            "小程序", "最近使用", "我的小程序", "全部频道", "编辑", "完成编辑"
         )
 
         private const val SESSION_TIMEOUT_MS = 5 * 60 * 1000L
@@ -111,6 +116,18 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var token = 0L
+
+    /** 每次从暂停中恢复 +1：checkActive() 发现它变过，就说明当前这段等待已被暂停打断，需要重新识别页面 */
+    @Volatile
+    private var resumeSignal = 0L
+
+    /** 最近一次已点击「兑换」提交的兑换码：若提交后被暂停打断，不再重复提交，直接记为“没有提示” */
+    @Volatile
+    private var submittedCode: String? = null
+
+    /** 点「兑换」提交后临时挂上的“兑换反馈窗口采集器”（只在等待结果期间非空） */
+    @Volatile
+    private var outcomeCollector: OutcomeCollector? = null
 
     private val pauseLock = Object()
 
@@ -185,6 +202,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         }
         pausedAccum += SystemClock.uptimeMillis() - pausedAt
         paused = false
+        resumeSignal++
         synchronized(pauseLock) {
             try {
                 pauseLock.notifyAll()
@@ -310,7 +328,52 @@ class RedeemAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    /**
+     * 只在“等兑换结果”期间干活：专门采集「兑换反馈窗口」里的文本变化。
+     *  - TYPE_WINDOW_CONTENT_CHANGED / TYPE_VIEW_TEXT_CHANGED：只收兑换页所在窗口（windowId == 采集器 windowId）的，
+     *    事件里的 text 就是刚刚变化/出现的反馈文字（WebView 里的兑换结果弹窗就是这种）
+     *  - TYPE_WINDOW_STATE_CHANGED：新弹出的对话框窗口（windowId 既不是兑换页窗口、也不是提交前已有的窗口）
+     *    → 把该窗口子树里的文本收进来（前提是文本量像弹窗而不是整页）
+     * 支付宝首页、状态栏、别的 App 的事件一概不收。
+     */
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val c = outcomeCollector ?: return
+        if (event == null) return
+        try {
+            if (event.packageName?.toString() != ALIPAY_PKG) return
+            when (event.eventType) {
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                    val wid = event.windowId
+                    // 只认“新弹出的独立窗口”（对话框）；兑换页自己窗口或提交前就存在的窗口一律不算
+                    if (wid == c.windowId || wid in c.beforeWindowIds) return
+                    val src = event.source ?: return
+                    if (src.packageName?.toString() != ALIPAY_PKG) return
+                    val nodes = ArrayList<AccessibilityNodeInfo>()
+                    collectTree(src, nodes)
+                    val texts = ArrayList<String>()
+                    for (n in nodes) {
+                        try {
+                            if (!isVisible(n)) continue
+                            val t = nodeText(n)
+                            if (t.length >= 2 && !isOutcomeNoise(t)) texts.add(t)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    // 反馈弹窗只有寥寥几条文字；几十条的那是整页（例如被切回首页），不要
+                    if (texts.isNotEmpty() && texts.size <= 8) c.addAll(texts)
+                }
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                    if (c.windowId != -1 && event.windowId != c.windowId) return
+                    try {
+                        event.text.forEach { c.add(it) }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
 
     override fun onInterrupt() = Unit
 
@@ -329,6 +392,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         ignoreForeignUntil = 0L
         progressText = ""
         foreignStreak = 0
+        submittedCode = null
         running = true
         val myToken = SystemClock.uptimeMillis()
         token = myToken
@@ -357,6 +421,12 @@ class RedeemAccessibilityService : AccessibilityService() {
         mainHandler.postDelayed(timeoutTask, SESSION_TIMEOUT_MS)
     }
 
+    /**
+     * 会话主循环。每一轮开始前都可以“重新锚定”页面（needEnter = true）：
+     * 首次进入、以及每次「暂停 → 继续」恢复后，都会先识别当前在哪个 App / 哪个页面，
+     * 再自动回到「极赏星球」兑换码输入页继续当前兑换码——不管暂停期间用户停在了
+     * 支付宝首页、极赏星球的其他页面、别的 App 还是系统桌面。
+     */
     private fun runSession(trigger: String) {
         val results = ArrayList<RedeemResult>()
         var fatal: String? = null
@@ -367,41 +437,88 @@ class RedeemAccessibilityService : AccessibilityService() {
                 fatal = "还没有配置兑换码"
                 return
             }
-            ensureAwakeAndUnlocked()
-            if (!openPlanet(Prefs.getAppId(this))) {
-                fatal = "未能进入「极赏星球」页面"
-                return
-            }
-            for ((idx, code) in codes.withIndex()) {
-                checkActive()
-                progressText = "第 ${idx + 1}/${codes.size} 个兑换码 ${Prefs.maskCode(code)}"
-                Logs.i(this, "— 第 ${idx + 1}/${codes.size} 个兑换码：${Prefs.maskCode(code)}")
-                val r = try {
-                    redeemOne(code)
-                } catch (e: CancelledException) {
-                    throw e
-                } catch (e: Throwable) {
-                    RedeemResult(code, Status.ERROR, e.message ?: e.javaClass.simpleName)
-                }
-                results.add(r)
-                // 逐条落盘：App 的兑换码列表右侧会实时显示每个码的结果（成功/失败原因/优惠信息）
+            var awake = false
+            var needEnter = true
+            var idx = 0
+            while (idx < codes.size) {
+                val code = codes[idx]
                 try {
-                    Prefs.setCodeResult(this, CodeResult(r.code, r.status, r.detail, System.currentTimeMillis()))
-                } catch (_: Throwable) {
+                    if (needEnter) {
+                        if (!awake) {
+                            ensureAwakeAndUnlocked()
+                            awake = true
+                        }
+                        submittedCode = null
+                        progressText = "进入「极赏星球」兑换码页"
+                        Logs.i(this, "当前界面：${describeForeground()}，正在进入「极赏星球」兑换码页…")
+                        if (!ensureRedeemPage()) {
+                            fatal = "未能进入「极赏星球」页面"
+                            break
+                        }
+                        needEnter = false
+                        progressText = "第 ${idx + 1}/${codes.size} 个兑换码 ${Prefs.maskCode(code)}"
+                        Logs.i(this, "— 第 ${idx + 1}/${codes.size} 个兑换码：${Prefs.maskCode(code)}")
+                    }
+                    val r: RedeemResult = try {
+                        redeemOne(code)
+                    } catch (e: CancelledException) {
+                        throw e
+                    } catch (e: ResumedException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        RedeemResult(code, Status.ERROR, e.message ?: e.javaClass.simpleName)
+                    }
+                    results.add(r)
+                    // 逐条落盘：App 的兑换码列表右侧会实时显示每个码的结果（成功/失败弹窗原文/优惠信息）
+                    try {
+                        Prefs.setCodeResult(this, CodeResult(r.code, r.status, r.detail, System.currentTimeMillis()))
+                    } catch (_: Throwable) {
+                    }
+                    Logs.i(this, "  → ${r.status.label}${if (r.detail.isNotBlank()) "（${r.detail}）" else ""}")
+                    if (r.status == Status.RISK) {
+                        Logs.i(this, "触发安全验证/风控，停止后续尝试")
+                        if (fatal == null) fatal = "触发安全验证，已停止"
+                        break
+                    }
+                    // 页面明显异常（没到兑换页 / 选不到按钮）：不再把剩下的码一个个空跑，直接停下并抓页面
+                    if (r.status == Status.ERROR && (r.detail.startsWith("找不到兑换") || r.detail.startsWith("无法回到兑换码输入页"))) {
+                        Logs.i(this, "页面状态异常，停止后续尝试")
+                        if (fatal == null) fatal = r.detail
+                        break
+                    }
+                    submittedCode = null
+                    idx++
+                    pause(300)
+                } catch (e: ResumedException) {
+                    // 暂停后恢复：之前那段等待的页面上下文已经失效（旧页面可能早被切走），先识别当前在哪，再重新进入兑换码页
+                    val where = describeForeground()
+                    if (submittedCode == code) {
+                        // 已经点过「兑换」但没等到结果：不再重复提交（避免重复兑换）。
+                        // 若结果弹窗还停在屏幕上，就按弹窗原文记录；否则记为「没有提示」。
+                        val shown = outcomeOnScreenNow()
+                        val r = if (shown != null) {
+                            RedeemResult(code, shown.first, shown.second)
+                        } else {
+                            RedeemResult(code, Status.UNKNOWN, "提交后被暂停，没有等到结果")
+                        }
+                        Logs.i(this, "↻ 已恢复执行（当前：$where）。本码已点过「兑换」被暂停打断，按当前页面记为：${r.status.label}${if (r.detail.isNotBlank()) "（${r.detail}）" else ""}")
+                        results.add(r)
+                        try {
+                            Prefs.setCodeResult(this, CodeResult(r.code, r.status, r.detail, System.currentTimeMillis()))
+                        } catch (_: Throwable) {
+                        }
+                        if (r.status == Status.RISK) {
+                            Logs.i(this, "触发安全验证/风控，停止后续尝试")
+                            if (fatal == null) fatal = "触发安全验证，已停止"
+                            break
+                        }
+                        submittedCode = null
+                        idx++
+                    } else {
+                        Logs.i(this, "↻ 已恢复执行（当前：$where），重新进入兑换码页后继续当前兑换码")
+                    }
+                    needEnter = true
                 }
-                Logs.i(this, "  → ${r.status.label}${if (r.detail.isNotBlank()) "（${r.detail}）" else ""}")
-                if (r.status == Status.RISK) {
-                    Logs.i(this, "触发安全验证/风控，停止后续尝试")
-                    if (fatal == null) fatal = "触发安全验证，已停止"
-                    break
-                }
-                // 页面明显异常（没到兑换页 / 选不到按钮）：不再把剩下的码一个个空跑，直接停下并抓页面
-                if (r.status == Status.ERROR && (r.detail.startsWith("找不到兑换") || r.detail.startsWith("无法回到兑换码输入页"))) {
-                    Logs.i(this, "页面状态异常，停止后续尝试")
-                    if (fatal == null) fatal = r.detail
-                    break
-                }
-                pause(300)
             }
         } catch (e: CancelledException) {
             fatal = if (stopByUser) "已手动停止" else "任务被中断（超时）"
@@ -453,7 +570,36 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     private class CancelledException : RuntimeException()
 
+    /** 暂停后恢复：当前这段等待/导航的页面上下文已经失效，抛回会话主循环重新识别页面并回到兑换码页 */
+    private class ResumedException : RuntimeException()
+
+    /**
+     * 兑换反馈窗口采集器：点「兑换」前挂上、拿到结果后摘掉。
+     * 只收“兑换页所在窗口（windowId）”里的内容变化文本，以及新弹出的对话框窗口文本；
+     * 用 inner class 是为了复用外层的 isOutcomeNoise() 过滤加载中/页面骨架等非结果文字。
+     */
+    private inner class OutcomeCollector(val windowId: Int, val beforeWindowIds: Set<Int>) {
+        private val texts = LinkedHashSet<String>()
+
+        @Synchronized
+        fun add(raw: CharSequence?) {
+            val t = raw?.toString()?.trim() ?: return
+            if (t.length < 2) return
+            if (isOutcomeNoise(t)) return
+            texts.add(t)
+        }
+
+        @Synchronized
+        fun addAll(list: Collection<String>) {
+            for (t in list) add(t)
+        }
+
+        @Synchronized
+        fun snapshot(): List<String> = ArrayList(texts)
+    }
+
     private fun checkActive() {
+        val sig0 = resumeSignal
         while (paused && !stopByUser) {
             try {
                 synchronized(pauseLock) { pauseLock.wait(300) }
@@ -463,6 +609,8 @@ class RedeemAccessibilityService : AccessibilityService() {
             }
         }
         if (stopByUser || Thread.currentThread().isInterrupted) throw CancelledException()
+        // 这一轮等待/检查期间发生过“暂停 → 继续”：不能再用旧页面的上下文往下走
+        if (resumeSignal != sig0) throw ResumedException()
         checkInterference()
     }
 
@@ -719,7 +867,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         val w = dm.widthPixels
         val h = dm.heightPixels
         if (w <= 0 || h <= 0) return false
-        val nodes = allNodes()
+        val nodes = alipayNodes()
         var tabsBottom = 0
         for (n in nodes) {
             if (!isVisible(n)) continue
@@ -787,7 +935,7 @@ class RedeemAccessibilityService : AccessibilityService() {
      *  - 向上找祖先：先遇到“小程序”角标 → 是卡片（加分）；先遇到营销词且没有“小程序” → 是 Banner（大幅减分）
      */
     private fun findPlanetSearchResult(): AccessibilityNodeInfo? {
-        val nodes = allNodes().filter { isVisible(it) && !isInsideEditable(it) }
+        val nodes = alipayNodes().filter { isVisible(it) && !isInsideEditable(it) }
         if (nodes.isEmpty()) return null
         val cands = nodes.filter { n ->
             val t = nodeText(n).trim()
@@ -858,7 +1006,7 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     /** 搜索结果页里「兑换码 · 输入兑换码领专属优惠」的直达卡片 */
     private fun findSearchShortcut(): AccessibilityNodeInfo? {
-        val nodes = allNodes().filter { isVisible(it) && !isEditable(it) }
+        val nodes = alipayNodes().filter { isVisible(it) && !isEditable(it) }
         return nodes.firstOrNull {
             nodeText(it).trim() == "兑换码" && ENTRY_EXCLUDES.none { ex -> nodeText(it).contains(ex) }
         } ?: nodes.firstOrNull { nodeText(it).contains("输入兑换码") }
@@ -919,7 +1067,11 @@ class RedeemAccessibilityService : AccessibilityService() {
     // ------------------------------------------------------------------ 单个兑换码
 
     private fun redeemOne(code: String): RedeemResult {
-        ensureInputPage()
+        submittedCode = null
+        if (findCodeInput() == null && !ensureRedeemPage()) {
+            autoDump("redeem:no-input-page")
+            throw IllegalStateException("无法回到兑换码输入页")
+        }
 
         // 1) 找到兑换码输入框
         var edit = waitCodeInput(3000)
@@ -955,11 +1107,24 @@ class RedeemAccessibilityService : AccessibilityService() {
             autoDump("redeem:no-submit")
             return RedeemResult(code, Status.ERROR, "找不到兑换按钮")
         }
+        // 提交前先准备好“反馈窗口采集器”：记下兑换页所在窗口（输入框所在窗口）与提交前已有的支付宝窗口
+        val redeemWinId = try {
+            (findCodeInput() ?: edit).windowId
+        } catch (_: Throwable) {
+            -1
+        }
+        val beforeWindowIds = alipayWindowIds()
+        val collector = OutcomeCollector(redeemWinId, beforeWindowIds)
+        outcomeCollector = collector
         Logs.i(this, "  点击「${nodeText(submit).take(8)}」提交")
-        clickNode(submit)
-
-        // 4) 等结果文案（命中关键词立刻返回；词库外的新提示 1.8 秒后也会直接当结果返回）
-        return waitOutcome(code, before, 12_000)
+        try {
+            clickNode(submit)
+            submittedCode = code
+            // 4) 等“兑换反馈窗口”的提示（命中关键词立刻返回；词库外的新提示稳定 1.6 秒后也会当结果返回）
+            return waitOutcome(code, before, 12_000, collector, beforeWindowIds)
+        } finally {
+            outcomeCollector = null
+        }
     }
 
     private fun waitCodeInput(timeoutMs: Long): AccessibilityNodeInfo? {
@@ -984,54 +1149,100 @@ class RedeemAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /** 保证当前处在“兑换码输入页”；不在就想办法回去（再次兑换 / 返回 / 重新拉起） */
-    private fun ensureInputPage() {
-        dismissPopups()
-
-        val again = findTextNode(RE_ENTRY_TEXTS)
-        if (again != null) {
-            Logs.i(this, "点击“${nodeText(again).take(10)}”")
-            clickNode(again)
-            pause(800)
-            if (waitCodeInput(2500) != null) return
-        }
-
-        if (findCodeInput() != null) return
-
-        tryClickEntry()
-        if (waitCodeInput(2500) != null) return
-
-        // 只有在确认是支付宝深层页面时才按返回；认不出的页面/加载中不按，免得把支付宝退出到桌面
-        if (looksLikeDeepAlipayPage()) {
-            try {
-                performGlobalAction(GLOBAL_ACTION_BACK)
-            } catch (_: Throwable) {
+    /** 描述当前前台是什么应用 / 什么页面（日志 + 恢复判断用；只在工作线程调用） */
+    private fun describeForeground(): String {
+        return try {
+            val pkg = currentTopPkg()
+            when {
+                pkg == ALIPAY_PKG -> {
+                    val texts = collectTexts()
+                    when {
+                        findCodeInput() != null -> "支付宝·极赏星球兑换码页"
+                        looksLikeAlipayHome(texts) -> "支付宝·首页"
+                        looksLikeResultsPage() -> "支付宝·搜索结果页"
+                        texts.any { it.contains(PLANET) } ||
+                            texts.any { t -> CODE_PAGE_WORDS.any { t.contains(it) } } -> "支付宝·极赏星球页面"
+                        else -> "支付宝·其他页面"
+                    }
+                }
+                pkg.isEmpty() -> "未知页面"
+                pkg == packageName -> "星券助手"
+                isForeignApp(pkg) -> "其他应用（${appLabel(pkg)}）"
+                else -> "系统界面（$pkg）"
             }
-            pause(900)
-            tryClickEntry()
-            if (waitCodeInput(2500) != null) return
+        } catch (_: Throwable) {
+            "未知页面"
         }
-
-        Logs.i(this, "重新进入极赏星球…")
-        if (openPlanet(Prefs.getAppId(this)) && waitCodeInput(3000) != null) return
-        throw IllegalStateException("无法回到兑换码输入页")
     }
 
-    private fun tryClickEntry() {
-        val entry = findTextNode(ENTRY_KEYWORDS, excludes = ENTRY_EXCLUDES)
-        if (entry != null && !isEditable(entry)) {
-            clickNode(entry)
-            pause(900)
+    /**
+     * 确保已经进入「极赏星球」的兑换码输入页——无论此刻停在哪：
+     *  - 已在兑换码输入页 → 直接 true
+     *  - 在极赏星球自己的页面（首页 / 弹窗 / 兑换结果页…）→ 先点“再次兑换 / 兑换码入口 / 点击输入”，不行再按一次返回（仅限确认的深层页面）
+     *  - 在支付宝首页 / 搜索结果页 / 别的 App / 桌面 → 用 AppID 的 URL Scheme 直接重新拉起（openPlanet 内含支付宝搜索兜底）
+     * 绝不盲按返回：支付宝首页按返回会退到桌面（上一版“暂停后继续会退回桌面”的根因之一）。
+     */
+    private fun ensureRedeemPage(): Boolean {
+        if (findCodeInput() != null) return true
+        val pkg = currentTopPkg()
+        if (pkg == ALIPAY_PKG) {
+            dismissPopups()
+            if (findCodeInput() != null) return true
+            val texts = collectTexts()
+            val atHomeOrResults = looksLikeAlipayHome(texts) || looksLikeResultsPage()
+            if (!atHomeOrResults) {
+                // 极赏星球自己的页面，或支付宝里的其他深层页面：先试着直接点回兑换码页
+                if (tryReachCodeInput(3000)) return true
+                if (looksLikeDeepAlipayPage()) {
+                    Logs.i(this, "尝试返回上一级页面…")
+                    try {
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                    } catch (_: Throwable) {
+                    }
+                    pause(900)
+                    if (tryReachCodeInput(2500)) return true
+                }
+            }
         }
-        val hint = findTextNode(INPUT_HINTS)
-        if (hint != null) {
-            clickNode(hint)
-            pause(700)
+        Logs.i(this, "重新进入「极赏星球」…")
+        return openPlanet(Prefs.getAppId(this)) && waitCodeInput(3000) != null
+    }
+
+    /** 在“极赏星球”相关页面里尝试点回兑换码输入页：再次兑换 → 兑换码入口 → 点击输入 */
+    private fun tryReachCodeInput(timeoutMs: Long): Boolean {
+        val deadline = tNow() + timeoutMs
+        while (tNow() < deadline) {
+            checkActive()
+            dismissPopups()
+            if (findCodeInput() != null) return true
+            val again = findTextNode(RE_ENTRY_TEXTS)
+            if (again != null && !isEditable(again)) {
+                Logs.i(this, "点击“${nodeText(again).take(10)}"")
+                clickNode(again)
+                pause(800)
+                if (waitCodeInput(1500) != null) return true
+            }
+            if (findCodeInput() != null) return true
+            val entry = findTextNode(ENTRY_KEYWORDS, excludes = ENTRY_EXCLUDES)
+            if (entry != null && !isEditable(entry)) {
+                Logs.i(this, "点击“${nodeText(entry).take(12)}"入口")
+                clickNode(entry)
+                pause(900)
+                if (waitCodeInput(1500) != null) return true
+            }
+            val hint = findTextNode(INPUT_HINTS)
+            if (hint != null) {
+                clickNode(hint)
+                pause(600)
+                if (waitCodeInput(1500) != null) return true
+            }
+            pause(300)
         }
+        return false
     }
 
     private fun findSubmitNode(words: List<String>): AccessibilityNodeInfo? {
-        val hits = allNodes().filter { n ->
+        val hits = alipayNodes().filter { n ->
             isVisible(n) && n.isEnabled && !isEditable(n) && nodeText(n).trim() in words
         }
         if (hits.isEmpty()) return null
@@ -1063,21 +1274,45 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 提交后只等“支付宝页面上新冒出来的提示文字”，原样记录，不做失败原因分类。
-     *  - 新文案里出现“兑换成功 / 已存入…” → 成功（detail = 弹窗原文；稍等 0.35 秒再收一次，把晚渲染的券信息带上）
+     * 提交后只读「兑换反馈窗口」里的提示文字，原样记录，不做失败原因分类：
+     *  1) 优先：反馈窗口采集器收到的文本 —— 兑换页所在窗口的内容变化事件（WebView 内弹窗）
+     *     + 新弹出的对话框窗口（独立 window）的整窗文本；
+     *  2) 采集器什么都没收到时，才退回“整页新文本对比”（freshOutcome，带页面骨架/整页替换过滤）。
+     * 判定：
+     *  - 出现“兑换成功 / 已存入…” → 成功（detail = 弹窗原文；稍等 0.35 秒再收一次，把晚渲染的券信息带上）
      *  - 出现安全验证类文字 → 触发验证（停止后续兑换）
      *  - 其它新文案稳定 1.6 秒没变 → 作为“未成功”的提示原文直接返回
      *  - 一直没有任何新文案 → 等到 timeoutMs 返回“没有提示”
-     * 只读支付宝自己的窗口（状态栏的网速/通知、悬浮球、别的应用都不再混进来）。
      */
-    private fun waitOutcome(code: String, before: List<String>, timeoutMs: Long): RedeemResult {
+    private fun waitOutcome(
+        code: String,
+        before: List<String>,
+        timeoutMs: Long,
+        collector: OutcomeCollector,
+        beforeWindowIds: Set<Int>
+    ): RedeemResult {
         val beforeSet = before.toHashSet()
         val start = tNow()
         var firstSeenAt = 0L
         var lastTexts = ""
         while (tNow() - start < timeoutMs) {
             checkActive()
-            val fresh = freshOutcome(beforeSet)
+
+            // 1) 反馈窗口：事件采集到的文本 + 新弹出的对话框窗口文本
+            val winTexts = ArrayList<String>()
+            for (t in collector.snapshot()) if (t !in winTexts) winTexts.add(t)
+            val newWin = newAlipayWindowTexts(beforeWindowIds)
+            if (newWin.isNotEmpty()) {
+                collector.addAll(newWin)
+                for (t in newWin) if (t !in winTexts) winTexts.add(t)
+            }
+            // 采集器里攒了太多条（不是弹窗该有的量）就当成页面切换，不用
+            if (winTexts.size > 8) winTexts.clear()
+
+            // 2) 没收到反馈窗口文本时才退回整页对比
+            val fromFeedbackWindow = winTexts.isNotEmpty()
+            val fresh: List<String> = if (fromFeedbackWindow) winTexts else freshOutcome(beforeSet)
+
             if (fresh.isNotEmpty()) {
                 val joined = fresh.joinToString(" | ")
                 if (joined != lastTexts) {
@@ -1086,8 +1321,15 @@ class RedeemAccessibilityService : AccessibilityService() {
                 }
                 if (SUCCESS_WORDS.any { joined.contains(it) }) {
                     pause(350)
-                    val again = freshOutcome(beforeSet)
-                    val detail = shortDetail((if (again.isNotEmpty()) again else fresh).joinToString(" | "))
+                    val after = if (fromFeedbackWindow) {
+                        val extra = ArrayList<String>()
+                        for (t in collector.snapshot()) if (t !in extra) extra.add(t)
+                        for (t in newAlipayWindowTexts(beforeWindowIds)) if (t !in extra) extra.add(t)
+                        if (extra.size in 1..8) extra else fresh
+                    } else {
+                        freshOutcome(beforeSet).ifEmpty { fresh }
+                    }
+                    val detail = shortDetail(after.joinToString(" | "))
                     Logs.i(this, "    页面提示：$detail")
                     return RedeemResult(code, Status.SUCCESS, detail)
                 }
@@ -1107,7 +1349,7 @@ class RedeemAccessibilityService : AccessibilityService() {
             }
             pause(250)
         }
-        Logs.i(this, "    等了 ${timeoutMs / 1000} 秒，页面没有出现任何新提示")
+        Logs.i(this, "    等了 ${timeoutMs / 1000} 秒，兑换反馈窗口没有出现任何提示")
         try {
             autoDump("outcome:none")
         } catch (_: Throwable) {
@@ -1115,11 +1357,56 @@ class RedeemAccessibilityService : AccessibilityService() {
         return RedeemResult(code, Status.UNKNOWN, "等了 ${timeoutMs / 1000} 秒，页面没有出现提示")
     }
 
+    /** 提交前已存在的“支付宝应用窗口” id 集合（用来识别提交后新弹出的对话框窗口） */
+    private fun alipayWindowIds(): Set<Int> {
+        val out = HashSet<Int>()
+        try {
+            windows?.forEach { w ->
+                try {
+                    if (w != null && w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                        w.root?.packageName?.toString() == ALIPAY_PKG
+                    ) out.add(w.id)
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    /** 新弹出的支付宝对话框窗口（提交前没有的 window id）里的可见文本，已过滤噪声，去重 */
+    private fun newAlipayWindowTexts(beforeWindowIds: Set<Int>): List<String> {
+        val out = LinkedHashSet<String>()
+        try {
+            windows?.forEach { w ->
+                try {
+                    if (w == null || w.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@forEach
+                    if (w.id in beforeWindowIds) return@forEach
+                    val r = w.root ?: return@forEach
+                    if (r.packageName?.toString() != ALIPAY_PKG) return@forEach
+                    val nodes = ArrayList<AccessibilityNodeInfo>()
+                    collectTree(r, nodes)
+                    for (n in nodes) {
+                        if (!isVisible(n)) continue
+                        val t = nodeText(n)
+                        if (t.length >= 2 && !isOutcomeNoise(t)) out.add(t)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return ArrayList(out)
+    }
+
     /** 提交后新出现、且不是页面静态按钮/输入框占位/加载中之类的文字 */
     private fun freshOutcome(beforeSet: Set<String>): List<String> {
-        return collectTexts().filter { t ->
+        val fresh = collectTexts().filter { t ->
             t.length >= 2 && t !in beforeSet && !isOutcomeNoise(t)
         }
+        // 真正的兑换结果弹窗只会多出寥寥几条文字；一下子冒出十几条新文本 = 整个页面被换掉了（例如被切回首页），不是结果
+        if (fresh.size > 8) return emptyList()
+        return fresh
     }
 
     private fun isOutcomeNoise(t: String): Boolean {
@@ -1129,12 +1416,45 @@ class RedeemAccessibilityService : AccessibilityService() {
         if (s.contains("加载中") || s.contains("请稍候") || s.contains("兑换中") ||
             s.contains("提交中") || s.contains("处理中")
         ) return true
+        // 系统通知 / 状态栏 / 网速之类的噪声（不属于兑换结果弹窗；如「秒杀订阅提醒」）
+        if (s.contains("订阅提醒") || s.contains("秒杀订阅") || s.contains("KB/s") ||
+            s.contains("网速") || s.contains("实时网速")
+        ) return true
+        // 天气组件（如「晴 -2℃」）
+        if (s.contains("℃")) return true
+        // 无障碍把整页骨架拼成的一条长文本（如「首页 · 理财 · 视频 · 消息 · 我的 · 搜索框 · 信阳 · 晴 -2℃ · 更多操作 · 全部 · 天天秒杀…」）
+        if (s.split(" · ").size >= 3) return true
         return false
     }
 
     private fun shortDetail(joined: String): String {
         val s = joined.replace(" | ", " · ").trim()
         return if (s.length > 60) s.take(60) + "…" else s
+    }
+
+    /**
+     * 暂停恢复后：如果兑换结果的弹窗还停在屏幕上，直接按弹窗原文认出成功 / 风控（只认短文案，避免把说明文字当成结果）。
+     * 返回 null 表示当前屏幕上没有可识别的结果提示。
+     */
+    private fun outcomeOnScreenNow(): Pair<Status, String>? {
+        return try {
+            val texts = collectTexts()
+            val ok = texts.firstOrNull { t -> t.length <= 20 && SUCCESS_WORDS.any { t.contains(it) } }
+            if (ok != null) {
+                val detail = shortDetail(ok)
+                Logs.i(this, "    页面提示：$detail")
+                return Status.SUCCESS to detail
+            }
+            val risk = texts.firstOrNull { t -> t.length <= 20 && RISK_WORDS.any { t.contains(it) } }
+            if (risk != null) {
+                val detail = shortDetail(risk)
+                Logs.i(this, "    页面提示：$detail")
+                return Status.RISK to detail
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     // ------------------------------------------------------------------ 弹窗
@@ -1144,7 +1464,9 @@ class RedeemAccessibilityService : AccessibilityService() {
      * “关闭”特别处理：屏幕顶部 160dp 以内的是支付宝小程序的胶囊关闭按钮，点了会直接退出小程序回到首页！
      */
     private fun dismissPopups() {
-        val nodes = allNodes()
+        // 已经在兑换码输入页（弹层里有输入框 + “兑换”按钮）时不再去点任何“关闭”，免得把兑换弹层关掉
+        if (findCodeInput() != null) return
+        val nodes = alipayNodes()
         val visibleTexts = ArrayList<String>()
         for (n in nodes) {
             if (isVisible(n)) {
@@ -1323,9 +1645,15 @@ class RedeemAccessibilityService : AccessibilityService() {
         return tab >= 1
     }
 
-    /** 支付宝搜索结果页：顶部有 全部 / 综合 + 那排分类 Tab（至少命中 3 个） */
+    /**
+     * 支付宝搜索结果页：顶部有 全部 / 综合 + 那排分类 Tab（至少命中 3 个）。
+     * 注意：支付宝首页也常出现「全部 / 视频 / 理财」这类字样，必须先排除首页
+     * （否则首页会被当成搜索结果页 → 被当成“深层页面”按返回 → 支付宝直接退到桌面）。
+     */
     private fun looksLikeResultsPage(): Boolean {
         val texts = collectTexts()
+        if (looksLikeAlipayHome(texts)) return false
+        if (texts.any { it == "首页" || it.startsWith("首页") } && texts.any { it == "我的" || it.startsWith("我的") }) return false
         if (!texts.any { it == "全部" || it == "综合" }) return false
         val score = RESULT_TAB_WORDS.count { w -> texts.any { it == w } }
         return score >= 3
@@ -1368,6 +1696,8 @@ class RedeemAccessibilityService : AccessibilityService() {
     private fun looksLikeDeepAlipayPage(): Boolean {
         val texts = collectTexts()
         if (texts.isEmpty()) return false
+        // 首页永远不算深层页面（首页上也可能出现“兑换码/搜索”等字样）
+        if (looksLikeAlipayHome(texts)) return false
         if (looksLikeResultsPage()) return true
         if (texts.any { it.contains(PLANET) }) return true
         if (texts.any { t -> CODE_PAGE_WORDS.any { t.contains(it) } }) return true
@@ -1459,7 +1789,7 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     private fun findFirstVisibleEdit(): AccessibilityNodeInfo? {
-        return allNodes().firstOrNull { isEditable(it) && isVisible(it) }
+        return alipayNodes().firstOrNull { isEditable(it) && isVisible(it) }
     }
 
     // ------------------------------------------------------------------ 节点工具
@@ -1468,32 +1798,6 @@ class RedeemAccessibilityService : AccessibilityService() {
         rootInActiveWindow
     } catch (_: Throwable) {
         null
-    }
-
-    private fun allNodes(): List<AccessibilityNodeInfo> {
-        val roots = ArrayList<AccessibilityNodeInfo>()
-        val seenWindows = HashSet<Int>()
-        try {
-            safeRoot()?.let {
-                roots.add(it)
-                seenWindows.add(it.windowId)
-            }
-        } catch (_: Throwable) {
-        }
-        try {
-            windows?.forEach { w ->
-                try {
-                    if (w != null && seenWindows.add(w.id)) {
-                        w.root?.let { roots.add(it) }
-                    }
-                } catch (_: Throwable) {
-                }
-            }
-        } catch (_: Throwable) {
-        }
-        val out = ArrayList<AccessibilityNodeInfo>()
-        for (r in roots) collectTree(r, out)
-        return out
     }
 
     private fun collectTree(root: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>) {
@@ -1549,7 +1853,7 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     /** 当前页面是否有“兑换”语境（防止把支付宝首页的搜索框当成兑换码输入框） */
     private fun hasRedeemContext(): Boolean {
-        for (n in allNodes()) {
+        for (n in alipayNodes()) {
             if (!isVisible(n)) continue
             val t = nodeText(n)
             if (t.isNotEmpty() && CODE_PAGE_WORDS.any { t.contains(it) }) return true
@@ -1569,7 +1873,7 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     private fun findCodeInput(): AccessibilityNodeInfo? {
-        val edit = allNodes().firstOrNull { isCodeInput(it) } ?: return null
+        val edit = alipayNodes().firstOrNull { isCodeInput(it) } ?: return null
         if (!hasRedeemContext()) return null
         return edit
     }
@@ -1590,7 +1894,7 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     private fun findTextNode(keywords: List<String>, excludes: List<String> = emptyList()): AccessibilityNodeInfo? {
-        for (n in allNodes()) {
+        for (n in alipayNodes()) {
             if (!isVisible(n)) continue
             val t = nodeText(n)
             if (t.isEmpty()) continue
@@ -1604,7 +1908,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         val deadline = tNow() + timeoutMs
         while (tNow() < deadline) {
             checkActive()
-            for (n in allNodes()) {
+            for (n in alipayNodes()) {
                 val ok = try {
                     isVisible(n) && predicate(n)
                 } catch (_: Throwable) {
@@ -1636,7 +1940,8 @@ class RedeemAccessibilityService : AccessibilityService() {
         try {
             windows?.forEach { w ->
                 try {
-                    if (w != null) add(w.root)
+                    // 只取“应用窗口”：系统状态栏 / 通知（例如「秒杀订阅提醒」）、输入法、悬浮窗的文本都不算
+                    if (w != null && w.type == AccessibilityWindowInfo.TYPE_APPLICATION) add(w.root)
                 } catch (_: Throwable) {
                 }
             }
