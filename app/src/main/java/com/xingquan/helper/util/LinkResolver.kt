@@ -25,6 +25,22 @@ object LinkResolver {
 
     fun extractUrl(text: String): String? = URL_REGEX.find(text)?.value
 
+    /**
+     * 拉取一份网络文本（如仓库里的兑换码文件 codes.txt）。
+     * 返回 (文本, 说明)；失败时文本为 null，说明里是原因。阻塞网络调用，必须在子线程里调用。
+     */
+    fun fetchText(input: String): Pair<String?, String> {
+        val raw = input.trim()
+        if (raw.isEmpty()) return null to "网址为空"
+        val url = extractUrl(raw) ?: return null to "不是有效的网址（需以 http:// 或 https:// 开头）"
+        return try {
+            val (body, _) = httpGet(url)
+            if (body.isBlank()) null to "内容为空" else body to "成功"
+        } catch (e: Exception) {
+            null to "请求失败（${e.message ?: e.javaClass.simpleName}）"
+        }
+    }
+
     /** 返回 (appId, 说明)；失败时 appId 为 null */
     fun resolveAppId(input: String): Pair<String?, String> {
         val raw = input.trim()

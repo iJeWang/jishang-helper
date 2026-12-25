@@ -36,12 +36,26 @@ object Prefs {
     fun setCodesRaw(ctx: Context, value: String) =
         sp(ctx).edit().putString(K_CODES, value).apply()
 
-    fun getCodes(ctx: Context): List<String> = getCodesRaw(ctx)
-        .lineSequence()
-        .map { it.trim() }
-        .filter { it.isNotEmpty() && !it.startsWith("#") }
-        .distinct()
-        .toList()
+    /**
+     * 解析一行兑换码：
+     *  - 空行、以 # 或 ＃ 开头的整行注释 → 返回 null
+     *  - 写在兑换码后面的 # 也当作注释（方便加解释说明），如：steam666  # 666 专属码
+     * 返回去掉注释后的兑换码。
+     */
+    fun parseCodeLine(line: String): String? {
+        val s = line.trim()
+        if (s.isEmpty()) return null
+        val cut = s.indexOfFirst { it == '#' || it == '＃' }
+        val code = (if (cut >= 0) s.substring(0, cut) else s).trim()
+        if (code.isEmpty()) return null
+        return code
+    }
+
+    /** 把一段多行文本（可含注释）解析成去重后的兑换码列表（用于保存、批量编辑、网络导入） */
+    fun parseCodes(raw: String): List<String> =
+        raw.lineSequence().mapNotNull { parseCodeLine(it) }.distinct().toList()
+
+    fun getCodes(ctx: Context): List<String> = parseCodes(getCodesRaw(ctx))
 
     // ---------- 小程序 AppID ----------
     /**
