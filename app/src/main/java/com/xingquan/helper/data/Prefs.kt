@@ -100,9 +100,11 @@ object Prefs {
     fun setTimeText(ctx: Context, value: String) =
         sp(ctx).edit().putString(K_TIME, value).apply()
 
+    private val TIME_RE = Regex("^(\\d{1,2}):(\\d{2})(?::(\\d{2}))?$")
+
     /** 解析 HH:mm 或 HH:mm:ss，返回 (时, 分, 秒)；格式非法返回 null */
     fun parseTime(text: String): Triple<Int, Int, Int>? {
-        val m = Regex("^(\\d{1,2}):(\\d{2})(?::(\\d{2}))?$").matchEntire(text.trim()) ?: return null
+        val m = TIME_RE.matchEntire(text.trim()) ?: return null
         val h = m.groupValues[1].toInt()
         val min = m.groupValues[2].toInt()
         val s = m.groupValues[3].ifEmpty { "0" }.toInt()
@@ -151,10 +153,14 @@ object Prefs {
     private const val K_CODE_RESULTS = "code_results"
     private const val FS = '\u001F'
 
+    fun getCodeResultsRaw(ctx: Context): String = sp(ctx).getString(K_CODE_RESULTS, "") ?: ""
+
     @Synchronized
-    fun getCodeResults(ctx: Context): Map<String, CodeResult> {
+    fun getCodeResults(ctx: Context): Map<String, CodeResult> = parseCodeResults(getCodeResultsRaw(ctx))
+
+    /** 把持久化的“每个兑换码最近一次结果”文本解析成 Map（纯内存，不读磁盘） */
+    fun parseCodeResults(raw: String): Map<String, CodeResult> {
         val out = LinkedHashMap<String, CodeResult>()
-        val raw = sp(ctx).getString(K_CODE_RESULTS, "") ?: ""
         if (raw.isBlank()) return out
         for (line in raw.split('\n')) {
             if (line.isBlank()) continue
@@ -201,18 +207,20 @@ object Prefs {
      * 从 AppID 或极赏星球分享链接（可能是 URL 编码后的 scheme 链接）中提取小程序 AppID。
      * 支持 "appId=202100xxxx"、"appId%3D202100xxxx" 以及纯数字 AppID。
      */
+    private val APP_ID_ONLY_RE = Regex("^\\d{8,}$")
+    private val APP_ID_IN_TEXT_RE = Regex("appid\\s*=\\s*(\\d{8,})", RegexOption.IGNORE_CASE)
+
     fun extractAppId(input: String): String? {
         val raw = input.trim()
         if (raw.isEmpty()) return null
-        if (Regex("^\\d{8,}$").matches(raw)) return raw
+        if (APP_ID_ONLY_RE.matches(raw)) return raw
         val decoded = try {
             URLDecoder.decode(raw, "UTF-8")
         } catch (e: Exception) {
             raw
         }
-        val regex = Regex("appid\\s*=\\s*(\\d{8,})", RegexOption.IGNORE_CASE)
         for (src in listOf(decoded, raw)) {
-            val m = regex.find(src)
+            val m = APP_ID_IN_TEXT_RE.find(src)
             if (m != null) return m.groupValues[1]
         }
         return null
