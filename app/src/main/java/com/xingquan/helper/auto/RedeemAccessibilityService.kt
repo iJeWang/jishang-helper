@@ -1217,7 +1217,7 @@ class RedeemAccessibilityService : AccessibilityService() {
             if (findCodeInput() != null) return true
             val again = findTextNode(RE_ENTRY_TEXTS)
             if (again != null && !isEditable(again)) {
-                Logs.i(this, "点击“${nodeText(again).take(10)}"")
+                Logs.i(this, "点击“${nodeText(again).take(10)}”")
                 clickNode(again)
                 pause(800)
                 if (waitCodeInput(1500) != null) return true
@@ -1225,7 +1225,7 @@ class RedeemAccessibilityService : AccessibilityService() {
             if (findCodeInput() != null) return true
             val entry = findTextNode(ENTRY_KEYWORDS, excludes = ENTRY_EXCLUDES)
             if (entry != null && !isEditable(entry)) {
-                Logs.i(this, "点击“${nodeText(entry).take(12)}"入口")
+                Logs.i(this, "点击“${nodeText(entry).take(12)}”入口")
                 clickNode(entry)
                 pause(900)
                 if (waitCodeInput(1500) != null) return true
