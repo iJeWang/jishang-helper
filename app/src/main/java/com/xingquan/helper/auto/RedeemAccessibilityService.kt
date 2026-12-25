@@ -344,27 +344,59 @@ class RedeemAccessibilityService : AccessibilityService() {
             when (event.eventType) {
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                     val wid = event.windowId
-                    // 只认“新弹出的独立窗口”（对话框）；兑换页自己窗口或提交前就存在的窗口一律不算
+                    // 只认“新弹出的独立窗口”（对话框 / Toast）；兑换页自己窗口或提交前就存在的窗口一律不算
                     if (wid == c.windowId || wid in c.beforeWindowIds) return
-                    val src = event.source ?: return
-                    if (src.packageName?.toString() != ALIPAY_PKG) return
-                    val nodes = ArrayList<AccessibilityNodeInfo>()
-                    collectTree(src, nodes)
                     val texts = ArrayList<String>()
-                    for (n in nodes) {
+                    // 1) 事件自带的文本：Toast 窗口常常只有 event.text，拿不到 source 子树
+                    try {
+                        event.text.forEach { t ->
+                            val s = t?.toString()?.trim().orEmpty()
+                            if (s.length >= 2 && !isOutcomeNoise(s) && s !in texts) texts.add(s)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                    // 2) source 子树里的文本；source 为空就按 windowId 去找那个新窗口（Toast 是独立的系统窗口）的 root
+                    val roots = ArrayList<AccessibilityNodeInfo>()
+                    try {
+                        val src = event.source
+                        if (src != null && src.packageName?.toString() == ALIPAY_PKG) roots.add(src)
+                    } catch (_: Throwable) {
+                    }
+                    if (roots.isEmpty()) {
                         try {
-                            if (!isVisible(n)) continue
-                            val t = nodeText(n)
-                            if (t.length >= 2 && !isOutcomeNoise(t)) texts.add(t)
+                            windows?.forEach { w ->
+                                try {
+                                    if (w != null && w.id == wid) {
+                                        val r = w.root
+                                        if (r != null && r.packageName?.toString() == ALIPAY_PKG) roots.add(r)
+                                    }
+                                } catch (_: Throwable) {
+                                }
+                            }
                         } catch (_: Throwable) {
                         }
                     }
-                    // 反馈弹窗只有寥寥几条文字；几十条的那是整页（例如被切回首页），不要
+                    for (root in roots) {
+                        val nodes = ArrayList<AccessibilityNodeInfo>()
+                        collectTree(root, nodes)
+                        for (n in nodes) {
+                            try {
+                                if (!isVisible(n)) continue
+                                val t = nodeText(n)
+                                if (t.length >= 2 && !isOutcomeNoise(t) && t !in texts) texts.add(t)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                    // 反馈弹窗 / Toast 只有寥寥几条文字；几十条的那是整页（例如被切回首页），不要
                     if (texts.isNotEmpty() && texts.size <= 8) c.addAll(texts)
                 }
                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
                 AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
-                    if (c.windowId != -1 && event.windowId != c.windowId) return
+                    // 兑换页所在窗口，或者提交后新弹出来的窗口（单独的 Toast / 对话框窗口）的文本都收；
+                    // 提交前就存在的其它窗口（状态栏、通知、别的页面）一概不收
+                    val wid = event.windowId
+                    if (c.windowId != -1 && wid != c.windowId && wid in c.beforeWindowIds) return
                     try {
                         event.text.forEach { c.add(it) }
                     } catch (_: Throwable) {
@@ -480,6 +512,12 @@ class RedeemAccessibilityService : AccessibilityService() {
                         if (fatal == null) fatal = "触发安全验证，已停止"
                         break
                     }
+                    // 反馈是“该身份证今日兑换次数已达上限”这类硬上限提示：后面的码也兑不了，直接停
+                    if (r.status == Status.FAIL && isHardLimit(r.detail)) {
+                        Logs.i(this, "今日兑换次数已达上限，停止后续尝试")
+                        if (fatal == null) fatal = "兑换次数已达上限，已停止"
+                        break
+                    }
                     // 页面明显异常（没到兑换页 / 选不到按钮）：不再把剩下的码一个个空跑，直接停下并抓页面
                     if (r.status == Status.ERROR && (r.detail.startsWith("找不到兑换") || r.detail.startsWith("无法回到兑换码输入页"))) {
                         Logs.i(this, "页面状态异常，停止后续尝试")
@@ -510,6 +548,11 @@ class RedeemAccessibilityService : AccessibilityService() {
                         if (r.status == Status.RISK) {
                             Logs.i(this, "触发安全验证/风控，停止后续尝试")
                             if (fatal == null) fatal = "触发安全验证，已停止"
+                            break
+                        }
+                        if (r.status == Status.FAIL && isHardLimit(r.detail)) {
+                            Logs.i(this, "今日兑换次数已达上限，停止后续尝试")
+                            if (fatal == null) fatal = "兑换次数已达上限，已停止"
                             break
                         }
                         submittedCode = null
@@ -553,6 +596,13 @@ class RedeemAccessibilityService : AccessibilityService() {
             }
             syncFloating()
         }
+    }
+
+    /** “今日兑换次数已达上限 / 达到上限 / 次数已用完”这类硬上限提示：再试后面的码也没用 */
+    private fun isHardLimit(detail: String): Boolean {
+        if (detail.isEmpty()) return false
+        return detail.contains("已达上限") || detail.contains("达到上限") || detail.contains("次数已用完") ||
+            detail.contains("次数用完") || detail.contains("次数上限")
     }
 
     private fun buildSummary(results: List<RedeemResult>, fatal: String?): String {
@@ -1121,7 +1171,7 @@ class RedeemAccessibilityService : AccessibilityService() {
             clickNode(submit)
             submittedCode = code
             // 4) 等“兑换反馈窗口”的提示（命中关键词立刻返回；词库外的新提示稳定 1.6 秒后也会当结果返回）
-            return waitOutcome(code, before, 12_000, collector, beforeWindowIds)
+            return waitOutcome(code, before, 8_000, collector, beforeWindowIds)
         } finally {
             outcomeCollector = null
         }
@@ -1357,15 +1407,16 @@ class RedeemAccessibilityService : AccessibilityService() {
         return RedeemResult(code, Status.UNKNOWN, "等了 ${timeoutMs / 1000} 秒，页面没有出现提示")
     }
 
-    /** 提交前已存在的“支付宝应用窗口” id 集合（用来识别提交后新弹出的对话框窗口） */
+    /**
+     * 提交前已存在的“支付宝窗口” id 集合（应用窗口 + 系统窗口都算：例如常驻的通知窗口），
+     * 用来识别提交后新弹出的窗口 —— 对话框窗口、Toast 窗口都行（Toast 在无障碍里是 TYPE_SYSTEM 系统窗口）。
+     */
     private fun alipayWindowIds(): Set<Int> {
         val out = HashSet<Int>()
         try {
             windows?.forEach { w ->
                 try {
-                    if (w != null && w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                        w.root?.packageName?.toString() == ALIPAY_PKG
-                    ) out.add(w.id)
+                    if (w != null && w.root?.packageName?.toString() == ALIPAY_PKG) out.add(w.id)
                 } catch (_: Throwable) {
                 }
             }
@@ -1374,13 +1425,17 @@ class RedeemAccessibilityService : AccessibilityService() {
         return out
     }
 
-    /** 新弹出的支付宝对话框窗口（提交前没有的 window id）里的可见文本，已过滤噪声，去重 */
+    /**
+     * 新弹出的支付宝窗口（提交前没有的 window id）里的可见文本，已过滤噪声，去重。
+     * 不限窗口类型：对话框可能是应用窗口，而 Toast（“该身份证今日兑换次数已达上限”“兑换失败…”）
+     * 在无障碍里是单独的系统窗口（TYPE_SYSTEM），以前只认 TYPE_APPLICATION 所以一直读不到。
+     */
     private fun newAlipayWindowTexts(beforeWindowIds: Set<Int>): List<String> {
         val out = LinkedHashSet<String>()
         try {
             windows?.forEach { w ->
                 try {
-                    if (w == null || w.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@forEach
+                    if (w == null) return@forEach
                     if (w.id in beforeWindowIds) return@forEach
                     val r = w.root ?: return@forEach
                     if (r.packageName?.toString() != ALIPAY_PKG) return@forEach
