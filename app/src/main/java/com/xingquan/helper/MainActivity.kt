@@ -77,6 +77,9 @@ class MainActivity : Activity() {
 
         /** 「软件说明」里展示的仓库地址 */
         private const val REPO_URL = "https://github.com/iJeWang/xingquan-helper"
+
+        /** 「从网络导入」的默认地址：仓库根目录的 codes.txt（每行一个兑换码，可带 # 注释） */
+        private const val DEFAULT_IMPORT_URL = "https://raw.githubusercontent.com/iJeWang/xingquan-helper/main/codes.txt"
     }
 
     private lateinit var etTime: EditText
@@ -102,6 +105,9 @@ class MainActivity : Activity() {
 
     @Volatile
     private var resolvingLink = false
+
+    @Volatile
+    private var importingCodes = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
@@ -404,7 +410,11 @@ class MainActivity : Activity() {
         codeRowsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         codesCard.addView(codeRowsBox, lp(top = 2))
 
-        codesCard.addView(TextView(this).apply {
+        val codeTools = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        codeTools.addView(TextView(this).apply {
             text = "＋ 添加兑换码"
             textSize = 13f
             setTextColor(C_PRIMARY)
@@ -413,11 +423,21 @@ class MainActivity : Activity() {
                 addCodeRow("")
                 codeRows.lastOrNull()?.et?.requestFocus()
             }
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        codeTools.addView(TextView(this).apply {
+            text = "⇩ 从网络导入"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(dp(12), dp(7), 0, dp(3))
+            setOnClickListener { openImportDialog() }
         })
+        codesCard.addView(codeTools)
         codesCard.addView(TextView(this).apply {
-            text = "按从上到下的顺序依次尝试。每兑完一个，右侧立刻记下当时弹窗里的原话；码多时点右上「批量编辑」一次粘贴多行。"
+            text = "按从上到下的顺序依次尝试。每兑完一个，右侧立刻记下当时弹窗里的原话；码多时点右上「批量编辑」一次粘贴多行，也可以「从网络导入」。\n" +
+                "兑换码支持注释：以 # 开头的整行是注释（可以写在某个码的下一行作说明）；也可以写在兑换码后面，如：steam666  # 666 专属。"
             textSize = 12f
             setTextColor(C_TEXT_2)
+            setLineSpacing(dp(2).toFloat(), 1f)
         }, lp(top = 4))
         root.addView(codesCard)
 
@@ -496,11 +516,7 @@ class MainActivity : Activity() {
         swEnabled.isChecked = Prefs.isEnabled(this)
         etTime.setText(Prefs.getTimeText(this))
         etAppId.setText(Prefs.getAppId(this))
-        val codes = Prefs.getCodesRaw(this).lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .distinct()
-            .toList()
+        val codes = Prefs.parseCodes(Prefs.getCodesRaw(this))
         rebuildCodeRows(codes)
     }
 
@@ -944,10 +960,9 @@ class MainActivity : Activity() {
         refreshCodeResults()
     }
 
-    /** 当前各行里的兑换码（去掉空行），用于保存 */
+    /** 当前各行里的兑换码（去掉空行与 # 注释），用于保存 */
     private fun currentCodesRaw(): String =
-        codeRows.map { it.et.text.toString().trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
+        codeRows.mapNotNull { Prefs.parseCodeLine(it.et.text.toString()) }
             .distinct()
             .joinToString("\n")
 
@@ -957,7 +972,7 @@ class MainActivity : Activity() {
             textSize = 14f
             setTextColor(C_TEXT)
             setHintTextColor(C_HINT)
-            hint = "每行一个兑换码"
+            hint = "每行一个兑换码；# 开头是注释，也可以写在兑换码后面"
             gravity = Gravity.TOP or Gravity.START
             minLines = 6
             maxLines = 12
@@ -976,13 +991,94 @@ class MainActivity : Activity() {
             .setTitle("批量编辑兑换码")
             .setView(container)
             .setPositiveButton("确定") { _, _ ->
-                val list = box.text.toString().lineSequence()
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() && !it.startsWith("#") }
-                    .distinct()
-                    .toList()
+                val list = Prefs.parseCodes(box.text.toString())
                 rebuildCodeRows(list)
                 toast("已更新 ${list.size} 个兑换码，别忘了点「保存设置」")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ------------------------------------------------------------------ 从网络导入兑换码
+
+    /** 「从网络导入」：填兑换码文件的网址（纯文本，每行一个码，支持 # 注释），下载后选择替换或追加 */
+    private fun openImportDialog() {
+        val box = EditText(this).apply {
+            textSize = 13f
+            setTextColor(C_TEXT)
+            setHintTextColor(C_HINT)
+            hint = "兑换码文件的网址（http / https）"
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            background = roundedRect(C_INPUT_BG, 10, C_BORDER, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setText(DEFAULT_IMPORT_URL)
+            setSelection(text.length)
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        container.addView(TextView(this).apply {
+            text = "文件格式：纯文本，每行一个兑换码；# 开头的整行或 # 后面的内容会当作注释忽略。\n" +
+                "默认地址是本仓库里的 codes.txt；如果仓库是私有的，请先把仓库设为公开，或换成任意可直接访问的网址。"
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+        container.addView(box, lp(top = 10))
+        AlertDialog.Builder(this)
+            .setTitle("从网络导入兑换码")
+            .setView(container)
+            .setPositiveButton("导入") { _, _ -> startImport(box.text.toString().trim()) }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun startImport(url: String) {
+        if (url.isEmpty()) {
+            toast("请填写兑换码文件的网址")
+            return
+        }
+        if (importingCodes) {
+            toast("正在下载兑换码，请稍候…")
+            return
+        }
+        importingCodes = true
+        toast("正在下载兑换码…")
+        Thread({
+            val (text, msg) = LinkResolver.fetchText(url)
+            runOnUiThread {
+                importingCodes = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (text == null) {
+                    toast("导入失败：$msg")
+                    return@runOnUiThread
+                }
+                val list = Prefs.parseCodes(text)
+                if (list.isEmpty()) {
+                    toast("下载成功，但内容里没有找到兑换码")
+                    return@runOnUiThread
+                }
+                confirmImport(list)
+            }
+        }, "xq-import-codes").start()
+    }
+
+    /** 下载到兑换码后确认：替换当前列表，或追加到末尾 */
+    private fun confirmImport(codes: List<String>) {
+        val preview = codes.take(5).joinToString("、") + if (codes.size > 5) " 等" else ""
+        AlertDialog.Builder(this)
+            .setTitle("识别到 ${codes.size} 个兑换码")
+            .setMessage("$preview\n\n· 替换：用它们替换当前列表\n· 追加：保留当前兑换码，把新的加在后面（自动去重）")
+            .setPositiveButton("替换") { _, _ ->
+                rebuildCodeRows(codes)
+                toast("已替换为 ${codes.size} 个兑换码，别忘了点「保存设置」")
+            }
+            .setNeutralButton("追加") { _, _ ->
+                val merged = (Prefs.parseCodes(currentCodesRaw()) + codes).distinct()
+                rebuildCodeRows(merged)
+                toast("已追加，共 ${merged.size} 个兑换码，别忘了点「保存设置」")
             }
             .setNegativeButton("取消", null)
             .show()
@@ -1008,8 +1104,8 @@ class MainActivity : Activity() {
 
         val today = java.time.LocalDate.now()
         for (r in codeRows) {
-            val code = r.et.text.toString().trim()
-            val res = if (code.isEmpty() || code.startsWith("#")) null else results[code]
+            val code = Prefs.parseCodeLine(r.et.text.toString()) ?: ""
+            val res = if (code.isEmpty()) null else results[code]
             val badge = badgeOf(res)
             if (r.tvBadge.text.toString() != badge.first) r.tvBadge.text = badge.first
             if (r.tvBadge.currentTextColor != badge.second) r.tvBadge.setTextColor(badge.second)
