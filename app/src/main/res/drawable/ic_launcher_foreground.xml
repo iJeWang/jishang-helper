@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 白色五角星，位于自适应图标安全区内 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54.0,27.0 L60.94,44.45 L79.68,45.66 L65.22,57.65 L69.87,75.84 L54.0,65.8 L38.13,75.84 L42.78,57.65 L28.32,45.66 L47.06,44.45 Z" />
+    <!-- 右上角小星光 -->
+    <path
+        android:fillColor="#C7D2FE"
+        android:pathData="M76,26 L77.6,30.2 L81.8,31.8 L77.6,33.4 L76,37.6 L74.4,33.4 L70.2,31.8 L74.4,30.2 Z" />
+</vector>
