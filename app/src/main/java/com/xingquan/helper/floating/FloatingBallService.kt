@@ -321,7 +321,7 @@ class FloatingBallService : Service() {
             }
             handler.post {
                 if (len > 0) {
-                    toast("已抓取（$len 字符）：到星券助手日志卡点「复制诊断」")
+                    toast("已抓取（$len 字符）：到星券助手右上角「⋮」→「复制诊断」")
                 } else {
                     toast("抓取失败，请确认无障碍服务已开启")
                 }

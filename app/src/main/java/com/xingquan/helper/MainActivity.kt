@@ -1,0 +1,1203 @@
+package com.xingquan.helper
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlarmManager
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.Editable
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import com.xingquan.helper.auto.RedeemAccessibilityService
+import com.xingquan.helper.data.CodeResult
+import com.xingquan.helper.data.Prefs
+import com.xingquan.helper.data.Status
+import com.xingquan.helper.floating.FloatingBallService
+import com.xingquan.helper.schedule.DailyScheduler
+import com.xingquan.helper.util.AccessibilityUtil
+import com.xingquan.helper.util.LinkResolver
+import com.xingquan.helper.util.Notifier
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+
+/**
+ * 单页面板（纯 Android Framework 控件，无第三方依赖）：
+ *  - 六项状态检查：无障碍服务 / 通知权限 / 精确闹钟 / 电池优化 / 悬浮按钮 / 支付宝
+ *  - 每日定时开关与时间
+ *  - 进入方式（极赏星球 AppID 或分享链接）
+ *  - 兑换码表格：左侧输入框 / 右侧逐行显示该码结果（弹窗原文）
+ *  - 保存设置 / 立即运行
+ *  - 右上角「⋮」菜单：运行日志 / 复制诊断 / 清空日志 / 软件说明
+ */
+class MainActivity : Activity() {
+
+    companion object {
+        private const val C_PRIMARY = 0xFF4F46E5.toInt()
+        private const val C_PAGE_BG = 0xFFF4F5F9.toInt()
+        private const val C_TEXT = 0xFF111827.toInt()
+        private const val C_TEXT_2 = 0xFF6B7280.toInt()
+        private const val C_OK = 0xFF16A34A.toInt()
+        private const val C_WARN = 0xFFD97706.toInt()
+        private const val C_RED = 0xFFDC2626.toInt()
+        private const val C_BORDER = 0xFFE5E7EB.toInt()
+        private const val C_INPUT_BG = 0xFFF8FAFC.toInt()
+        private const val C_SOFT_BG = 0xFFF1F5F9.toInt()
+        private const val C_HINT = 0xFF9CA3AF.toInt()
+        private const val C_LOG_TEXT = 0xFF334155.toInt()
+        private const val REQ_NOTIFICATION = 42
+
+        /** 「软件说明」里展示的仓库地址 */
+        private const val REPO_URL = "https://github.com/iJeWang/xingquan-helper"
+    }
+
+    private lateinit var etTime: EditText
+    private lateinit var swEnabled: Switch
+    private lateinit var etAppId: EditText
+    private lateinit var tvBusyBadge: TextView
+    private lateinit var tvNext: TextView
+    private var logDialogTv: TextView? = null
+    private var logDialogLast: TextView? = null
+    private lateinit var codeRowsBox: LinearLayout
+    private val codeRows = ArrayList<CodeRow>()
+    private var lastCodeResultSig = ""
+
+    /** 兑换码表格的一行：左侧是输入框，右侧是结果徽标 + 原文小字 */
+    private class CodeRow(val et: EditText, val tvBadge: TextView, val tvDetail: TextView)
+
+    private lateinit var rowAccessibility: StatusRow
+    private lateinit var rowNotification: StatusRow
+    private lateinit var rowExactAlarm: StatusRow
+    private lateinit var rowBattery: StatusRow
+    private lateinit var rowFloating: StatusRow
+    private lateinit var rowAlipay: StatusRow
+
+    @Volatile
+    private var resolvingLink = false
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val ticker = object : Runnable {
+        override fun run() {
+            refreshLog()
+            handler.postDelayed(this, 800)
+        }
+    }
+
+    // ------------------------------------------------------------------ 生命周期
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        Notifier.ensureChannel(this)
+        setContentView(buildUi())
+        bindPrefs()
+        swEnabled.setOnCheckedChangeListener { _, _ -> saveFromUi() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (Prefs.isEnabled(this)) DailyScheduler.schedule(this)
+        syncFloatingBall()
+        refreshStatuses()
+        refreshNext()
+        refreshLog()
+        handler.postDelayed(ticker, 800)
+        // 悬浮服务是异步启动的，稍后再刷新一次状态
+        handler.postDelayed({ if (!isFinishing) refreshStatuses() }, 600)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(ticker)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        refreshStatuses()
+    }
+
+    // ------------------------------------------------------------------ 界面构建
+
+    private fun dp(v: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+    private fun lp(
+        width: Int = ViewGroup.LayoutParams.MATCH_PARENT,
+        height: Int = ViewGroup.LayoutParams.WRAP_CONTENT,
+        top: Int = 0,
+        bottom: Int = 0,
+        start: Int = 0
+    ): LinearLayout.LayoutParams = LinearLayout.LayoutParams(width, height).apply {
+        topMargin = dp(top)
+        bottomMargin = dp(bottom)
+        marginStart = dp(start)
+    }
+
+    private fun roundedRect(fill: Int, radiusDp: Int, strokeColor: Int? = null, strokeDp: Int = 0): GradientDrawable =
+        GradientDrawable().apply {
+            cornerRadius = dp(radiusDp).toFloat()
+            setColor(fill)
+            if (strokeColor != null && strokeDp > 0) setStroke(dp(strokeDp), strokeColor)
+        }
+
+    private fun card(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        background = roundedRect(Color.WHITE, 18, C_BORDER, 1)
+        elevation = dp(1).toFloat()
+        layoutParams = lp(top = 14)
+    }
+
+    private fun sectionTitle(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 16f
+        setTextColor(C_TEXT)
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun makeButton(text: String, filled: Boolean): Button = Button(this).apply {
+        this.text = text
+        textSize = 15f
+        setAllCaps(false)
+        stateListAnimator = null
+        minimumWidth = 0
+        minimumHeight = 0
+        setPadding(0, 0, 0, 0)
+        setTextColor(if (filled) Color.WHITE else C_PRIMARY)
+        background = if (filled) roundedRect(C_PRIMARY, 14) else roundedRect(Color.WHITE, 14, C_PRIMARY, 1)
+        layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f)
+    }
+
+    private fun buildUi(): View {
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(C_PAGE_BG)
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(22), dp(18), dp(36))
+        }
+        scroll.addView(
+            root,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+
+        // ---- 标题 + 右上角「更多」菜单（运行日志放在菜单里，不占主界面） ----
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titleCol.addView(TextView(this).apply {
+            text = "星券助手"
+            textSize = 30f
+            setTextColor(C_TEXT)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        titleCol.addView(TextView(this).apply {
+            text = "每天自动去「极赏星球」输入兑换码领券"
+            textSize = 14f
+            setTextColor(C_TEXT_2)
+        }, lp(top = 4))
+        headerRow.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        tvBusyBadge = TextView(this).apply {
+            text = "● 运行中"
+            textSize = 12f
+            setTextColor(C_OK)
+            visibility = View.GONE
+        }
+        headerRow.addView(tvBusyBadge)
+        headerRow.addView(TextView(this).apply {
+            text = "⋮"
+            textSize = 28f
+            setTextColor(C_TEXT)
+            contentDescription = "更多"
+            setPadding(dp(16), 0, dp(6), dp(10))
+            setOnClickListener { showMoreMenu(it) }
+        })
+        root.addView(headerRow)
+
+        // ---- 状态检查卡 ----
+        val statusCard = card()
+        rowAccessibility = StatusRow()
+        rowNotification = StatusRow()
+        rowExactAlarm = StatusRow()
+        rowBattery = StatusRow()
+        rowFloating = StatusRow()
+        rowAlipay = StatusRow()
+        listOf(rowAccessibility, rowNotification, rowExactAlarm, rowBattery, rowFloating, rowAlipay).forEach {
+            statusCard.addView(it.view)
+        }
+        root.addView(statusCard)
+
+        // ---- 定时卡 ----
+        val timeCard = card()
+        val swRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        swRow.addView(sectionTitle("定时领取"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        swEnabled = Switch(this)
+        swRow.addView(swEnabled)
+        timeCard.addView(swRow)
+
+        val timeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        timeRow.addView(TextView(this).apply {
+            text = "每天"
+            textSize = 14f
+            setTextColor(C_TEXT_2)
+        })
+        etTime = EditText(this).apply {
+            setText("00:00:05")
+            textSize = 16f
+            setTextColor(C_TEXT)
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_TIME
+            background = roundedRect(C_INPUT_BG, 10, C_BORDER, 1)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(112), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+        }
+        timeRow.addView(etTime)
+        timeRow.addView(TextView(this).apply {
+            text = " 开始（时:分:秒）"
+            textSize = 13f
+            setTextColor(C_TEXT_2)
+        })
+        timeCard.addView(timeRow, lp(top = 8))
+
+        tvNext = TextView(this).apply {
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+        }
+        timeCard.addView(tvNext, lp(top = 6))
+        timeCard.addView(TextView(this).apply {
+            text = "建议 00:00:05 左右；每日限量、先到先得。"
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+        }, lp(top = 2))
+        root.addView(timeCard)
+
+        // ---- 进入方式卡 ----
+        val entryCard = card()
+        entryCard.addView(sectionTitle("进入方式"))
+        entryCard.addView(TextView(this).apply {
+            text = "小程序 AppID 或分享链接（选填）"
+            textSize = 13f
+            setTextColor(C_TEXT_2)
+        }, lp(top = 8))
+        etAppId = EditText(this).apply {
+            hint = "粘贴「极赏星球」分享链接，或直接填 AppID"
+            textSize = 14f
+            setTextColor(C_TEXT)
+            setHintTextColor(C_HINT)
+            setSingleLine(true)
+            background = roundedRect(C_INPUT_BG, 10, C_BORDER, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        entryCard.addView(etAppId, lp(top = 6))
+        entryCard.addView(TextView(this).apply {
+            text = "填入默认 AppID（2021005184680168，推荐）"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(0, dp(8), 0, dp(4))
+            setOnClickListener {
+                etAppId.setText(Prefs.DEFAULT_APP_ID)
+                toast("已填入默认 AppID，别忘了点「保存设置」")
+            }
+        })
+        entryCard.addView(TextView(this).apply {
+            text = "获取方法：支付宝打开「极赏星球」→ 右上角「…」→ 分享 → 复制链接，粘贴到这里会自动识别 AppID。\n留空 = 先走「打开支付宝 → 搜索 极赏星球」，搜索失败会自动用默认 AppID 兜底（推荐直接填默认 AppID）。"
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }, lp(top = 2))
+        root.addView(entryCard)
+
+        // ---- 兑换码卡（左：兑换码输入框 / 右：兑换结果，逐行一一对应） ----
+        val codesCard = card()
+        val codesHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        codesHeader.addView(
+            sectionTitle("兑换码"),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        codesHeader.addView(TextView(this).apply {
+            text = "批量编辑"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(dp(10), dp(6), 0, dp(6))
+            setOnClickListener { openBatchEditDialog() }
+        })
+        codesHeader.addView(TextView(this).apply {
+            text = "清空结果"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(dp(14), dp(6), 0, dp(6))
+            setOnClickListener {
+                Prefs.clearCodeResults(this@MainActivity)
+                lastCodeResultSig = ""
+                refreshCodeResults()
+                toast("已清空结果记录")
+            }
+        })
+        codesCard.addView(codesHeader)
+
+        // 表头：左列兑换码 / 右列兑换结果
+        val tableHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tableHeader.addView(TextView(this).apply {
+            text = "兑换码"
+            textSize = 12f
+            setTextColor(C_HINT)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.46f)
+        })
+        tableHeader.addView(TextView(this).apply {
+            text = "兑换结果（弹窗原话）"
+            textSize = 12f
+            setTextColor(C_HINT)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.54f).apply {
+                marginStart = dp(10)
+            }
+        })
+        codesCard.addView(tableHeader, lp(top = 8))
+
+        codeRowsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        codesCard.addView(codeRowsBox, lp(top = 2))
+
+        codesCard.addView(TextView(this).apply {
+            text = "＋ 添加兑换码"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(0, dp(7), 0, dp(3))
+            setOnClickListener {
+                addCodeRow("")
+                codeRows.lastOrNull()?.et?.requestFocus()
+            }
+        })
+        codesCard.addView(TextView(this).apply {
+            text = "按从上到下的顺序依次尝试。每兑完一个，右侧立刻记下当时弹窗里的原话；码多时点右上「批量编辑」一次粘贴多行。"
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+        }, lp(top = 4))
+        root.addView(codesCard)
+
+        // ---- 按钮 ----
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnSave = makeButton("保存设置", filled = true)
+        val btnRun = makeButton("立即运行", filled = false)
+        btnSave.setOnClickListener { saveFromUi() }
+        btnRun.setOnClickListener { onRunClicked() }
+        btnRow.addView(btnSave)
+        btnRow.addView(btnRun, LinearLayout.LayoutParams(0, dp(50), 1f).apply { marginStart = dp(10) })
+        root.addView(btnRow, lp(top = 18))
+
+        root.addView(TextView(this).apply {
+            text = "配置只保存在本机；只有粘贴分享链接时才联网解析 AppID。请仅用于个人账号的日常领券，若触发安全验证请停止使用。\n若手机弹出「支付环境有风险 · 星券助手正在通过无障碍服务控制设备」：这是系统/支付保护的提示，点「去处理」→「设备受控状态检测」→ 找到星券助手 →「信任此应用」即可。"
+            textSize = 11f
+            setTextColor(C_HINT)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }, lp(top = 16))
+
+        return scroll
+    }
+
+    // ------------------------------------------------------------------ 状态行
+
+    private inner class StatusRow {
+        val view: LinearLayout = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        private val dot = TextView(this@MainActivity).apply {
+            textSize = 11f
+            width = dp(16)
+        }
+        private val title = TextView(this@MainActivity).apply {
+            textSize = 14f
+            setTextColor(C_TEXT)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        private val action = TextView(this@MainActivity).apply {
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(dp(10), dp(6), 0, dp(6))
+        }
+
+        init {
+            view.addView(dot)
+            view.addView(title)
+            view.addView(action)
+        }
+
+        fun bind(
+            ok: Boolean,
+            name: String,
+            actionText: String,
+            showWhenOk: Boolean = false,
+            onClick: (() -> Unit)? = null
+        ) {
+            dot.setTextColor(if (ok) C_OK else C_WARN)
+            dot.text = if (ok) "●" else "○"
+            title.text = name
+            if (onClick == null || actionText.isEmpty() || (ok && !showWhenOk)) {
+                action.visibility = View.GONE
+            } else {
+                action.visibility = View.VISIBLE
+                action.text = actionText
+                action.setOnClickListener { onClick() }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 数据绑定与刷新
+
+    private fun bindPrefs() {
+        swEnabled.isChecked = Prefs.isEnabled(this)
+        etTime.setText(Prefs.getTimeText(this))
+        etAppId.setText(Prefs.getAppId(this))
+        val codes = Prefs.getCodesRaw(this).lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .distinct()
+            .toList()
+        rebuildCodeRows(codes)
+    }
+
+    private fun refreshStatuses() {
+        val acc = AccessibilityUtil.isEnabled(this)
+        rowAccessibility.bind(
+            ok = acc,
+            name = "无障碍服务 · ${if (acc) "已开启" else "未开启"}",
+            actionText = "去开启"
+        ) {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (_: Throwable) {
+                toast("请到 系统设置 → 无障碍 中开启星券助手")
+            }
+        }
+
+        val notifOk = Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        rowNotification.bind(
+            ok = notifOk,
+            name = "通知权限 · ${if (notifOk) "已授权" else "未授权"}",
+            actionText = "授权"
+        ) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATION)
+            }
+        }
+
+        val am = getSystemService(AlarmManager::class.java)
+        val exactOk = Build.VERSION.SDK_INT < 31 || (am != null && am.canScheduleExactAlarms())
+        rowExactAlarm.bind(
+            ok = exactOk,
+            name = "精确闹钟 · ${if (exactOk) "已允许" else "未允许（定时可能延迟）"}",
+            actionText = "去允许"
+        ) {
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                } catch (_: Throwable) {
+                    toast("请到 系统设置 → 应用 → 特殊权限 → 闹钟和提醒 中允许")
+                }
+            }
+        }
+
+        val pm = getSystemService(PowerManager::class.java)
+        val batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(packageName)
+        rowBattery.bind(
+            ok = batteryOk,
+            name = "电池优化 · ${if (batteryOk) "已忽略（推荐）" else "未忽略（可能被系统杀掉）"}",
+            actionText = "去设置"
+        ) {
+            try {
+                @SuppressLint("BatteryLife")
+                val i = Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(i)
+            } catch (_: Throwable) {
+                try {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                } catch (_: Throwable) {
+                    toast("请到 系统设置 → 电池 → 电池优化 中把星券助手设为「不优化」")
+                }
+            }
+        }
+
+        val alipayOk = AccessibilityUtil.isAlipayInstalled(this)
+        rowAlipay.bind(
+            ok = alipayOk,
+            name = "支付宝 · ${if (alipayOk) "已安装" else "未安装"}",
+            actionText = "",
+            onClick = null
+        )
+
+        // 悬浮控制按钮：已关闭 / 缺悬浮窗权限 / 启动中 / 已开启
+        val floatEnabled = Prefs.isFloatingEnabled(this)
+        val canOverlay = Settings.canDrawOverlays(this)
+        val floatRunning = FloatingBallService.instance != null
+        when {
+            !floatEnabled -> rowFloating.bind(
+                ok = false,
+                name = "悬浮按钮 · 已关闭",
+                actionText = "开启"
+            ) {
+                Prefs.setFloatingEnabled(this, true)
+                if (!Settings.canDrawOverlays(this)) {
+                    toast("请允许「显示在其他应用上层」，返回后自动开启")
+                    openOverlaySettings()
+                }
+                syncFloatingBall()
+                refreshStatuses()
+            }
+            !canOverlay -> rowFloating.bind(
+                ok = false,
+                name = "悬浮按钮 · 需要「显示在其他应用上层」权限",
+                actionText = "去授权"
+            ) {
+                toast("请允许「显示在其他应用上层」，返回后自动开启")
+                openOverlaySettings()
+            }
+            !floatRunning -> rowFloating.bind(
+                ok = false,
+                name = "悬浮按钮 · 启动中…",
+                actionText = "立即开启"
+            ) {
+                syncFloatingBall()
+                handler.postDelayed({ if (!isFinishing) refreshStatuses() }, 600)
+            }
+            else -> rowFloating.bind(
+                ok = true,
+                name = "悬浮按钮 · 已开启（可拖动，点按展开 开始/暂停/停止）",
+                actionText = "关闭",
+                showWhenOk = true
+            ) {
+                Prefs.setFloatingEnabled(this, false)
+                stopService(Intent(this, FloatingBallService::class.java))
+                refreshStatuses()
+            }
+        }
+    }
+
+    private fun refreshNext() {
+        if (!Prefs.isEnabled(this)) {
+            tvNext.text = "定时已关闭"
+            return
+        }
+        val trigger = Prefs.getNextTrigger(this)
+        if (trigger <= 0L) {
+            tvNext.text = "尚未排程，请点「保存设置」"
+            return
+        }
+        val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
+        val today = ZonedDateTime.now().toLocalDate()
+        val dayText = when (zdt.toLocalDate()) {
+            today -> "今天"
+            today.plusDays(1) -> "明天"
+            else -> zdt.toLocalDate().toString()
+        }
+        val time = zdt.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm:ss"))
+        tvNext.text = "下次执行：$dayText $time"
+    }
+
+    private fun refreshLog() {
+        // 主界面只留一个右上角「运行中」小标记；日志正文在右上角「⋮ → 运行日志」弹窗里
+        val busy = RedeemAccessibilityService.instance?.isBusy() == true
+        if (::tvBusyBadge.isInitialized) {
+            tvBusyBadge.visibility = if (busy) View.VISIBLE else View.GONE
+        }
+
+        val dlgTv = logDialogTv
+        val dlgLast = logDialogLast
+        if (dlgTv != null) {
+            val log = Prefs.getLogs(this)
+            val shown = if (log.isBlank()) "暂无日志" else log.lines().takeLast(80).joinToString("\n")
+            if (dlgTv.text.toString() != shown) dlgTv.text = shown
+
+            val last = Prefs.getLastResult(this)
+            if (dlgLast != null) {
+                if (last.isNotBlank()) {
+                    dlgLast.visibility = View.VISIBLE
+                    val lastText = "上次结果：$last"
+                    if (dlgLast.text.toString() != lastText) dlgLast.text = lastText
+                } else {
+                    dlgLast.visibility = View.GONE
+                }
+            }
+        }
+
+        refreshCodeResults()
+    }
+
+    // ------------------------------------------------------------------ 右上角「更多」菜单
+
+    /** 点右上角 ⋮ 弹出的菜单：运行日志 / 复制诊断 / 清空日志 / 软件说明 */
+    private fun showMoreMenu(anchor: View) {
+        val pm = PopupMenu(this, anchor)
+        pm.menu.add(0, 1, 0, "运行日志")
+        pm.menu.add(0, 2, 1, "复制诊断")
+        pm.menu.add(0, 3, 2, "清空日志")
+        pm.menu.add(0, 4, 3, "软件说明")
+        pm.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> {
+                    showLogDialog()
+                    true
+                }
+                2 -> {
+                    copyDiagnostics()
+                    true
+                }
+                3 -> {
+                    Prefs.clearLogs(this)
+                    Prefs.setLastResult(this, "")
+                    refreshLog()
+                    toast("已清空日志")
+                    true
+                }
+                4 -> {
+                    showAboutDialog()
+                    true
+                }
+                else -> false
+            }
+        }
+        pm.show()
+    }
+
+    /** 软件说明：版本信息 / 仓库地址 / 版权声明 / 风险提示 */
+    private fun showAboutDialog() {
+        val verName = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+        val verCode = try {
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= 28) pi.longVersionCode else {
+                @Suppress("DEPRECATION")
+                pi.versionCode.toLong()
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+        val scroll = ScrollView(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), dp(4))
+        }
+        fun section(title: String, body: String) {
+            col.addView(TextView(this).apply {
+                text = title
+                textSize = 14f
+                setTextColor(C_TEXT)
+                typeface = Typeface.DEFAULT_BOLD
+            }, lp(top = 12))
+            col.addView(TextView(this).apply {
+                text = body
+                textSize = 13f
+                setTextColor(C_TEXT_2)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setTextIsSelectable(true)
+            }, lp(top = 4))
+        }
+
+        col.addView(TextView(this).apply {
+            text = "星券助手 v$verName（versionCode $verCode）"
+            textSize = 16f
+            setTextColor(C_TEXT)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        col.addView(TextView(this).apply {
+            text = "每天定时打开支付宝「极赏星球」小程序 → 点「兑换码」→ 自动填码领取优惠券的个人自用工具。无第三方依赖，配置只保存在本机。"
+            textSize = 13f
+            setTextColor(C_TEXT_2)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }, lp(top = 6))
+
+        section("仓库地址", if (REPO_URL.isBlank()) "（暂未填写，待上传到代码仓库后补充）" else REPO_URL)
+        section(
+            "版权声明",
+            "本软件为个人自用工具，源码与安装包版权归作者所有；仅供个人学习与自用，未经许可请勿用于商业售卖、二次分发或任何营利用途。"
+        )
+        section(
+            "风险提示",
+            "1. 本软件通过系统「无障碍服务」模拟点击实现自动领取，是非官方工具，与支付宝、「极赏星球」官方没有任何关系。\n" +
+                "2. 自动化操作可能被平台识别为异常，存在触发安全验证、活动资格被取消或账号受限等风险。请仅在自己账号上、按活动规则正常使用；一旦出现安全验证提示，请立即停止。\n" +
+                "3. 兑换次数、兑换码有效期、名额等以「极赏星球」页面为准，领取失败不补。\n" +
+                "4. 使用本软件产生的任何后果由使用者自行承担，继续使用即表示已知悉并接受以上风险。"
+        )
+
+        scroll.addView(col)
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("软件说明")
+            .setView(scroll)
+            .setPositiveButton("关闭", null)
+            .create()
+        dlg.show()
+        try {
+            val dm = resources.displayMetrics
+            dlg.window?.setLayout((dm.widthPixels * 0.94f).toInt(), (dm.heightPixels * 0.78f).toInt())
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 运行日志弹窗：上次结果 + 最近日志 + 排查说明；打开期间照常刷新 */
+    private fun showLogDialog() {
+        val scroll = ScrollView(this)
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(4), dp(18), dp(4))
+        }
+        val tvLast = TextView(this).apply {
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+            visibility = View.GONE
+            setLineSpacing(dp(1).toFloat(), 1f)
+        }
+        col.addView(tvLast)
+        val tv = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(C_LOG_TEXT)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            background = roundedRect(C_SOFT_BG, 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setTextIsSelectable(true)
+            text = "暂无日志"
+        }
+        col.addView(tv, lp(top = 6))
+        col.addView(TextView(this).apply {
+            text = "排查问题：停在出错的页面 → 点悬浮球「🔍 抓页面」→ 打开这里点「复制诊断」，粘贴出来即可；任务失败时也会自动抓取当时的页面结构。"
+            textSize = 11f
+            setTextColor(C_HINT)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }, lp(top = 8))
+        scroll.addView(col)
+
+        logDialogTv = tv
+        logDialogLast = tvLast
+        refreshLog()
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("运行日志")
+            .setView(scroll)
+            .setPositiveButton("复制诊断") { _, _ -> copyDiagnostics() }
+            .setNeutralButton("清空日志") { _, _ ->
+                Prefs.clearLogs(this)
+                Prefs.setLastResult(this, "")
+                refreshLog()
+                toast("已清空日志")
+            }
+            .setNegativeButton("关闭", null)
+            .setOnDismissListener {
+                logDialogTv = null
+                logDialogLast = null
+            }
+            .create()
+        dlg.show()
+        try {
+            val dm = resources.displayMetrics
+            dlg.window?.setLayout((dm.widthPixels * 0.94f).toInt(), (dm.heightPixels * 0.78f).toInt())
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ------------------------------------------------------------------ 兑换码行（左输入 / 右结果）
+
+    /** 新建一行：左侧兑换码输入框，右侧「结果徽标 + 弹窗原话」，逐行一一对应 */
+    private fun addCodeRow(code: String) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(5), 0, dp(5))
+        }
+        val et = EditText(this).apply {
+            hint = "输入兑换码"
+            textSize = 14f
+            setTextColor(C_TEXT)
+            setHintTextColor(C_HINT)
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT
+            background = roundedRect(C_INPUT_BG, 10, C_BORDER, 1)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.46f)
+            setText(code)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    lastCodeResultSig = ""
+                    refreshCodeResults()
+                }
+            })
+        }
+        val right = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.54f).apply {
+                marginStart = dp(10)
+            }
+        }
+        val badgeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tvBadge = TextView(this).apply {
+            text = "未兑换"
+            textSize = 13f
+            setTextColor(C_HINT)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnDel = TextView(this).apply {
+            text = "✕"
+            textSize = 12f
+            setTextColor(C_HINT)
+            setPadding(dp(8), dp(2), dp(2), dp(2))
+            setOnClickListener {
+                codeRowsBox.removeView(row)
+                codeRows.removeAll { it.et === et }
+                if (codeRows.isEmpty()) addCodeRow("")
+                lastCodeResultSig = ""
+                refreshCodeResults()
+            }
+        }
+        badgeRow.addView(tvBadge)
+        badgeRow.addView(btnDel)
+        val tvDetail = TextView(this).apply {
+            textSize = 11f
+            setTextColor(C_TEXT_2)
+            visibility = View.GONE
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(1).toFloat(), 1f)
+            setPadding(0, dp(1), 0, 0)
+        }
+        right.addView(badgeRow)
+        right.addView(tvDetail)
+        row.addView(et)
+        row.addView(right)
+        codeRowsBox.addView(row)
+        codeRows.add(CodeRow(et, tvBadge, tvDetail))
+        lastCodeResultSig = ""
+        refreshCodeResults()
+    }
+
+    /** 用给定的兑换码重建所有行（首次载入 / 批量编辑后）；列表为空时保留一个空输入框 */
+    private fun rebuildCodeRows(codes: List<String>) {
+        if (!::codeRowsBox.isInitialized) return
+        codeRowsBox.removeAllViews()
+        codeRows.clear()
+        val list = codes.ifEmpty { listOf("") }
+        for (c in list) addCodeRow(c)
+        lastCodeResultSig = ""
+        refreshCodeResults()
+    }
+
+    /** 当前各行里的兑换码（去掉空行），用于保存 */
+    private fun currentCodesRaw(): String =
+        codeRows.map { it.et.text.toString().trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .distinct()
+            .joinToString("\n")
+
+    /** 批量编辑：弹出多行输入框，一次粘贴/替换所有兑换码 */
+    private fun openBatchEditDialog() {
+        val box = EditText(this).apply {
+            textSize = 14f
+            setTextColor(C_TEXT)
+            setHintTextColor(C_HINT)
+            hint = "每行一个兑换码"
+            gravity = Gravity.TOP or Gravity.START
+            minLines = 6
+            maxLines = 12
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            background = roundedRect(C_INPUT_BG, 10, C_BORDER, 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setText(currentCodesRaw())
+            setSelection(text.length)
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        container.addView(box)
+        AlertDialog.Builder(this)
+            .setTitle("批量编辑兑换码")
+            .setView(container)
+            .setPositiveButton("确定") { _, _ ->
+                val list = box.text.toString().lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.startsWith("#") }
+                    .distinct()
+                    .toList()
+                rebuildCodeRows(list)
+                toast("已更新 ${list.size} 个兑换码，别忘了点「保存设置」")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /**
+     * 刷新每一行右侧的兑换结果：按该行输入框里的兑换码去查最近一次结果。
+     * 只改右侧文字，不重建输入框（避免正在打字时丢焦点）。
+     */
+    private fun refreshCodeResults() {
+        if (!::codeRowsBox.isInitialized) return
+        val results = Prefs.getCodeResults(this)
+        val sig = buildString {
+            for (r in codeRows) append(r.et.text.toString().trim()).append('\u0001')
+            append("##")
+            results.forEach { (k, v) ->
+                append(k).append('=').append(v.status.name).append(':').append(v.time).append(':')
+                    .append(v.detail).append('\u0001')
+            }
+        }
+        if (sig == lastCodeResultSig) return
+        lastCodeResultSig = sig
+
+        val today = java.time.LocalDate.now()
+        for (r in codeRows) {
+            val code = r.et.text.toString().trim()
+            val res = if (code.isEmpty() || code.startsWith("#")) null else results[code]
+            val badge = badgeOf(res)
+            if (r.tvBadge.text.toString() != badge.first) r.tvBadge.text = badge.first
+            if (r.tvBadge.currentTextColor != badge.second) r.tvBadge.setTextColor(badge.second)
+
+            if (res != null && res.detail.isNotBlank()) {
+                val whenText = formatResultTime(res.time, today)
+                val detail = if (whenText.isBlank()) res.detail else "$whenText · ${res.detail}"
+                if (r.tvDetail.text.toString() != detail) r.tvDetail.text = detail
+                if (r.tvDetail.visibility != View.VISIBLE) r.tvDetail.visibility = View.VISIBLE
+            } else if (r.tvDetail.visibility != View.GONE) {
+                r.tvDetail.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun badgeOf(res: CodeResult?): Pair<String, Int> = when {
+        res == null -> "未兑换" to C_HINT
+        res.status == Status.SUCCESS -> "✓ 兑换成功" to C_OK
+        res.status == Status.FAIL -> "✗ 未成功" to C_RED
+        res.status == Status.RISK -> "! 触发验证" to C_WARN
+        res.status == Status.ERROR -> "✗ 执行异常" to C_RED
+        else -> "? 没有提示" to C_TEXT_2
+    }
+
+    private fun formatResultTime(ts: Long, today: java.time.LocalDate): String {
+        if (ts <= 0L) return ""
+        return try {
+            val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(ts), ZoneId.systemDefault())
+            if (zdt.toLocalDate() == today) zdt.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm"))
+            else zdt.format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    // ------------------------------------------------------------------ 保存 / 运行
+
+    /** 复制“版本信息 + 运行日志 + 最近一次页面结构”到剪贴板，方便粘贴反馈 */
+    private fun copyDiagnostics() {
+        val ver = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+        val sb = StringBuilder()
+        sb.append("星券助手 v").append(ver).append(" / Android ").append(Build.VERSION.RELEASE)
+            .append(" / ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n')
+        sb.append("===== 运行日志 =====\n")
+        val logs = Prefs.getLogs(this)
+        sb.append(logs.takeLast(5000).ifBlank { "（暂无日志）" }).append('\n')
+        val dump = Prefs.getUiDump(this)
+        if (dump.isNotBlank()) {
+            sb.append("===== 页面结构（最近一次抓取）=====\n").append(dump)
+        } else {
+            sb.append("===== 页面结构 =====\n（暂无：停在出错页面，点悬浮球「🔍 抓页面」后再复制）\n")
+        }
+        try {
+            val cm = getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("星券助手诊断", sb.toString()))
+            toast(if (dump.isBlank()) "已复制日志（暂无页面结构）" else "已复制日志和页面结构，可直接粘贴发送")
+        } catch (_: Throwable) {
+            toast("复制失败，请长按日志手动复制")
+        }
+    }
+
+    private fun saveFromUi(): Boolean {
+        val timeText = etTime.text.toString().trim()
+        if (Prefs.parseTime(timeText) == null) {
+            toast("时间格式应为「时:分:秒」，例如 00:00:05")
+            return false
+        }
+        val rawEntry = etAppId.text.toString().trim()
+        val codesRaw = currentCodesRaw()
+        val enabled = swEnabled.isChecked
+
+        // 留空 → 走“支付宝内搜索”方式
+        if (rawEntry.isEmpty()) {
+            persistAndSchedule(timeText, "", codesRaw, enabled)
+            return true
+        }
+        // 本地已带 AppID（明文 / URL 编码）
+        val local = Prefs.extractAppId(rawEntry)
+        if (local != null) {
+            etAppId.setText(local)
+            persistAndSchedule(timeText, local, codesRaw, enabled)
+            return true
+        }
+        // 只有链接（如 wmslz.com 短链、ur.alipay.com 短链）→ 联网解析
+        val url = LinkResolver.extractUrl(rawEntry)
+        if (url == null) {
+            toast("没有识别出 AppID：请粘贴分享链接，或直接填数字 AppID")
+            return false
+        }
+        if (resolvingLink) {
+            toast("正在解析分享链接，请稍候…")
+            return false
+        }
+        resolvingLink = true
+        toast("正在解析分享链接…")
+        Thread({
+            val (appId, msg) = LinkResolver.resolveAppId(rawEntry)
+            runOnUiThread {
+                resolvingLink = false
+                if (appId != null) {
+                    etAppId.setText(appId)
+                    persistAndSchedule(timeText, appId, codesRaw, enabled)
+                    toast("已识别 AppID：$appId")
+                } else {
+                    toast("解析失败：$msg（也可清空此栏，改用支付宝搜索方式）")
+                }
+            }
+        }, "xq-resolve-link").start()
+        return false
+    }
+
+    private fun persistAndSchedule(timeText: String, appId: String, codesRaw: String, enabled: Boolean) {
+        Prefs.setTimeText(this, timeText)
+        Prefs.setAppId(this, appId)
+        Prefs.setCodesRaw(this, codesRaw)
+        Prefs.setEnabled(this, enabled)
+        DailyScheduler.schedule(this)
+        refreshNext()
+        toast("已保存")
+    }
+
+    // ------------------------------------------------------------------ 悬浮按钮
+
+    private fun syncFloatingBall() {
+        val want = Prefs.isFloatingEnabled(this) && Settings.canDrawOverlays(this)
+        if (want) {
+            if (FloatingBallService.instance == null) startFloatingService()
+        } else if (FloatingBallService.instance != null) {
+            stopService(Intent(this, FloatingBallService::class.java))
+        }
+    }
+
+    private fun startFloatingService() {
+        try {
+            startForegroundService(Intent(this, FloatingBallService::class.java))
+        } catch (e: Throwable) {
+            try {
+                startService(Intent(this, FloatingBallService::class.java))
+            } catch (t: Throwable) {
+                toast("悬浮按钮启动失败：${t.message}")
+            }
+        }
+    }
+
+    private fun openOverlaySettings() {
+        try {
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            } catch (_: Throwable) {
+                toast("请到 系统设置 → 应用 → 特殊权限 → 显示在其他应用上层 中允许星券助手")
+            }
+        }
+    }
+
+    private fun onRunClicked() {
+        if (!saveFromUi()) return
+        if (!AccessibilityUtil.isEnabled(this) || RedeemAccessibilityService.instance == null) {
+            AlertDialog.Builder(this)
+                .setTitle("需要先开启无障碍服务")
+                .setMessage("星券助手通过系统的「无障碍服务」模拟点击来领取。\n\n请到 系统设置 → 无障碍 → 已下载的服务 中找到「星券助手」并开启，然后回到这里再点「立即运行」。")
+                .setPositiveButton("去开启") { _, _ ->
+                    try {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    } catch (_: Throwable) {
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        if (Prefs.getCodes(this).isEmpty()) {
+            toast("请先填写至少一个兑换码")
+            return
+        }
+        RedeemAccessibilityService.instance?.startSession("手动运行")
+        toast("已开始，请勿操作手机")
+        handler.postDelayed({ moveTaskToBack(true) }, 500)
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+}
