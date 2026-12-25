@@ -90,18 +90,9 @@ class RedeemAccessibilityService : AccessibilityService() {
         /** 只有这些才需要中断后续兑换（安全验证/风控），其余提示一律原样记录 */
         private val RISK_WORDS = listOf("安全验证", "验证码", "身份验证", "操作频繁", "访问受限", "请完成验证")
 
-        /** 兑换后的提示里要忽略的“页面静态文案/按钮/输入框占位”（不是弹窗内容） */
-        private val OUTCOME_NOISE = setOf(
-            "关闭", "返回", "更多", "清空", "搜索", "取消", "确定", "知道了", "好的", "★", "券",
-            "加载中", "请稍候", "刷新", "完成",
-            "再次兑换", "继续兑换", "再兑一次", "立即兑换", "确认兑换", "马上兑换",
-            "立即领取", "立即兑换领取", "兑换", "领取", "提交",
-            "兑换码", "请输入兑换码", "点击输入", "输入兑换码", "填写兑换码",
-            // 支付宝首页 / 搜索页 / 小程序框架的页面骨架文字（页面被切走时会被当成“新提示”，绝不能记成兑换结果）
-            "首页", "理财", "视频", "消息", "我的", "搜索框", "更多操作", "全部", "综合",
-            "天天秒杀", "生活号", "服务", "关注", "推荐", "扫一扫", "收付款", "卡包", "出行",
-            "口碑", "余额宝", "市民中心", "蚂蚁森林", "蚂蚁庄园", "朋友", "账单", "收藏",
-            "小程序", "最近使用", "我的小程序", "全部频道", "编辑", "完成编辑"
+        /** 反馈弹窗 / Toast 里常见的按钮和静态文字（不是提示正文），读取时忽略 */
+        private val FEEDBACK_STATIC_WORDS = setOf(
+            "关闭", "返回", "确定", "知道了", "好的", "取消", "完成", "收起", "重试", "再试一次"
         )
 
         private const val SESSION_TIMEOUT_MS = 5 * 60 * 1000L
@@ -329,37 +320,42 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 只在“等兑换结果”期间干活：专门采集「兑换反馈窗口」里的文本变化。
-     *  - TYPE_WINDOW_CONTENT_CHANGED / TYPE_VIEW_TEXT_CHANGED：只收兑换页所在窗口（windowId == 采集器 windowId）的，
-     *    事件里的 text 就是刚刚变化/出现的反馈文字（WebView 里的兑换结果弹窗就是这种）
-     *  - TYPE_WINDOW_STATE_CHANGED：新弹出的对话框窗口（windowId 既不是兑换页窗口、也不是提交前已有的窗口）
-     *    → 把该窗口子树里的文本收进来（前提是文本量像弹窗而不是整页）
-     * 支付宝首页、状态栏、别的 App 的事件一概不收。
+     * 只在“等兑换结果”期间干活：专门采集「兑换反馈窗口」的文本。
+     *  - TYPE_NOTIFICATION_STATE_CHANGED：Android 把 Toast 作为“通知状态变化”事件发出（className 含 Toast），
+     *    event.text 就是提示原文 —— 兑换后的黑色提示条（“该身份证今日兑换次数已达上限”“兑换失败…”）走这种
+     *  - TYPE_WINDOW_STATE_CHANGED：新弹出的独立窗口（windowId 既不是兑换页窗口、也不在提交前的窗口集合里）
+     *    → 收它事件自带的 event.text，以及该窗口（按 source 或按 windowId 找 root）子树里的文本
+     *  - TYPE_WINDOW_CONTENT_CHANGED / TYPE_VIEW_TEXT_CHANGED：只收“新出现窗口”（Toast / 弹窗）里的文本变化
+     * 不再按包名 / 窗口类型 / 噪声词做过滤 —— 是不是反馈窗口只看“是不是提交后新冒出来的窗口”。
      */
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val c = outcomeCollector ?: return
         if (event == null) return
         try {
-            if (event.packageName?.toString() != ALIPAY_PKG) return
             when (event.eventType) {
+                AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
+                    val cls = event.className?.toString().orEmpty()
+                    if (!cls.contains("Toast", ignoreCase = true)) return
+                    try {
+                        event.text.forEach { c.add(it) }
+                    } catch (_: Throwable) {
+                    }
+                }
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                     val wid = event.windowId
-                    // 只认“新弹出的独立窗口”（对话框 / Toast）；兑换页自己窗口或提交前就存在的窗口一律不算
                     if (wid == c.windowId || wid in c.beforeWindowIds) return
                     val texts = ArrayList<String>()
-                    // 1) 事件自带的文本：Toast 窗口常常只有 event.text，拿不到 source 子树
                     try {
                         event.text.forEach { t ->
                             val s = t?.toString()?.trim().orEmpty()
-                            if (s.length >= 2 && !isOutcomeNoise(s) && s !in texts) texts.add(s)
+                            if (s.length >= 2 && !isFeedbackStatic(s) && s !in texts) texts.add(s)
                         }
                     } catch (_: Throwable) {
                     }
-                    // 2) source 子树里的文本；source 为空就按 windowId 去找那个新窗口（Toast 是独立的系统窗口）的 root
                     val roots = ArrayList<AccessibilityNodeInfo>()
                     try {
                         val src = event.source
-                        if (src != null && src.packageName?.toString() == ALIPAY_PKG) roots.add(src)
+                        if (src != null && src.packageName?.toString() != packageName) roots.add(src)
                     } catch (_: Throwable) {
                     }
                     if (roots.isEmpty()) {
@@ -368,7 +364,7 @@ class RedeemAccessibilityService : AccessibilityService() {
                                 try {
                                     if (w != null && w.id == wid) {
                                         val r = w.root
-                                        if (r != null && r.packageName?.toString() == ALIPAY_PKG) roots.add(r)
+                                        if (r != null && r.packageName?.toString() != packageName) roots.add(r)
                                     }
                                 } catch (_: Throwable) {
                                 }
@@ -383,20 +379,18 @@ class RedeemAccessibilityService : AccessibilityService() {
                             try {
                                 if (!isVisible(n)) continue
                                 val t = nodeText(n)
-                                if (t.length >= 2 && !isOutcomeNoise(t) && t !in texts) texts.add(t)
+                                if (t.length >= 2 && !isFeedbackStatic(t) && t !in texts) texts.add(t)
                             } catch (_: Throwable) {
                             }
                         }
                     }
-                    // 反馈弹窗 / Toast 只有寥寥几条文字；几十条的那是整页（例如被切回首页），不要
+                    // 反馈弹窗 / Toast 只有寥寥几条文字；几十条的那是整页，不算
                     if (texts.isNotEmpty() && texts.size <= 8) c.addAll(texts)
                 }
                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
                 AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
-                    // 兑换页所在窗口，或者提交后新弹出来的窗口（单独的 Toast / 对话框窗口）的文本都收；
-                    // 提交前就存在的其它窗口（状态栏、通知、别的页面）一概不收
                     val wid = event.windowId
-                    if (c.windowId != -1 && wid != c.windowId && wid in c.beforeWindowIds) return
+                    if (wid == c.windowId || wid in c.beforeWindowIds) return
                     try {
                         event.text.forEach { c.add(it) }
                     } catch (_: Throwable) {
@@ -531,15 +525,9 @@ class RedeemAccessibilityService : AccessibilityService() {
                     // 暂停后恢复：之前那段等待的页面上下文已经失效（旧页面可能早被切走），先识别当前在哪，再重新进入兑换码页
                     val where = describeForeground()
                     if (submittedCode == code) {
-                        // 已经点过「兑换」但没等到结果：不再重复提交（避免重复兑换）。
-                        // 若结果弹窗还停在屏幕上，就按弹窗原文记录；否则记为「没有提示」。
-                        val shown = outcomeOnScreenNow()
-                        val r = if (shown != null) {
-                            RedeemResult(code, shown.first, shown.second)
-                        } else {
-                            RedeemResult(code, Status.UNKNOWN, "提交后被暂停，没有等到结果")
-                        }
-                        Logs.i(this, "↻ 已恢复执行（当前：$where）。本码已点过「兑换」被暂停打断，按当前页面记为：${r.status.label}${if (r.detail.isNotBlank()) "（${r.detail}）" else ""}")
+                        // 已经点过「兑换」但没等到结果：不再重复提交（避免重复兑换），直接记为「没有提示」
+                        val r = RedeemResult(code, Status.UNKNOWN, "提交后被暂停，没有等到结果")
+                        Logs.i(this, "↻ 已恢复执行（当前：$where）。本码已点过「兑换」被暂停打断，记为：${r.status.label}（${r.detail}）")
                         results.add(r)
                         try {
                             Prefs.setCodeResult(this, CodeResult(r.code, r.status, r.detail, System.currentTimeMillis()))
@@ -625,8 +613,8 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     /**
      * 兑换反馈窗口采集器：点「兑换」前挂上、拿到结果后摘掉。
-     * 只收“兑换页所在窗口（windowId）”里的内容变化文本，以及新弹出的对话框窗口文本；
-     * 用 inner class 是为了复用外层的 isOutcomeNoise() 过滤加载中/页面骨架等非结果文字。
+     * 只收“提交后新出现的窗口（Toast / 弹窗）”里的事件文本，页面自己窗口（windowId）的文本变化不收；
+     * 用 inner class 是为了复用外层的 isFeedbackStatic() 过滤按钮文字。
      */
     private inner class OutcomeCollector(val windowId: Int, val beforeWindowIds: Set<Int>) {
         private val texts = LinkedHashSet<String>()
@@ -634,8 +622,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         @Synchronized
         fun add(raw: CharSequence?) {
             val t = raw?.toString()?.trim() ?: return
-            if (t.length < 2) return
-            if (isOutcomeNoise(t)) return
+            if (isFeedbackStatic(t)) return
             texts.add(t)
         }
 
@@ -1151,27 +1138,26 @@ class RedeemAccessibilityService : AccessibilityService() {
         pause(350)
 
         // 3) 点击兑换按钮（按钮可能晚一点点出现/变可用，最多等 3 秒）
-        val before = collectTexts()
         val submit = waitForSubmit(3000)
         if (submit == null) {
             autoDump("redeem:no-submit")
             return RedeemResult(code, Status.ERROR, "找不到兑换按钮")
         }
-        // 提交前先准备好“反馈窗口采集器”：记下兑换页所在窗口（输入框所在窗口）与提交前已有的支付宝窗口
+        // 提交前挂上“反馈窗口采集器”：记下兑换页所在窗口（输入框所在窗口）与提交前屏幕上已有的全部窗口
         val redeemWinId = try {
             (findCodeInput() ?: edit).windowId
         } catch (_: Throwable) {
             -1
         }
-        val beforeWindowIds = alipayWindowIds()
+        val beforeWindowIds = allWindowIds()
         val collector = OutcomeCollector(redeemWinId, beforeWindowIds)
         outcomeCollector = collector
         Logs.i(this, "  点击「${nodeText(submit).take(8)}」提交")
         try {
             clickNode(submit)
             submittedCode = code
-            // 4) 等“兑换反馈窗口”的提示（命中关键词立刻返回；词库外的新提示稳定 1.6 秒后也会当结果返回）
-            return waitOutcome(code, before, 8_000, collector, beforeWindowIds)
+            // 4) 等“提交后新出现的窗口”（Toast / 弹窗）里的提示（命中关键词立刻返回；其它新提示稳定 1 秒后也会当结果返回）
+            return waitOutcome(code, 5_000, collector, beforeWindowIds)
         } finally {
             outcomeCollector = null
         }
@@ -1324,61 +1310,52 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 提交后只读「兑换反馈窗口」里的提示文字，原样记录，不做失败原因分类：
-     *  1) 优先：反馈窗口采集器收到的文本 —— 兑换页所在窗口的内容变化事件（WebView 内弹窗）
-     *     + 新弹出的对话框窗口（独立 window）的整窗文本；
-     *  2) 采集器什么都没收到时，才退回“整页新文本对比”（freshOutcome，带页面骨架/整页替换过滤）。
+     * 提交后只读「兑换反馈窗口」——提交后新出现的窗口（Toast 窗口 / 对话框窗口，任何包名、任何窗口类型都算）：
+     *  - 采集器收到的事件文本：Toast 的 TYPE_NOTIFICATION_STATE_CHANGED（event.text 就是提示原文）、
+     *    新窗口的 TYPE_WINDOW_STATE_CHANGED / 内容变化事件；
+     *  - 轮询 windows 列表里新出现的窗口，直接把它的可见文字读出来（不再靠整页文本对比去猜）。
      * 判定：
      *  - 出现“兑换成功 / 已存入…” → 成功（detail = 弹窗原文；稍等 0.35 秒再收一次，把晚渲染的券信息带上）
      *  - 出现安全验证类文字 → 触发验证（停止后续兑换）
-     *  - 其它新文案稳定 1.6 秒没变 → 作为“未成功”的提示原文直接返回
-     *  - 一直没有任何新文案 → 等到 timeoutMs 返回“没有提示”
+     *  - 其它新文案稳定 1 秒没变 → 作为“未成功”的提示原文直接返回
+     *  - 一直没有任何新窗口 / 新文案 → 等到 timeoutMs 返回“没有提示”
      */
     private fun waitOutcome(
         code: String,
-        before: List<String>,
         timeoutMs: Long,
         collector: OutcomeCollector,
         beforeWindowIds: Set<Int>
     ): RedeemResult {
-        val beforeSet = before.toHashSet()
         val start = tNow()
         var firstSeenAt = 0L
         var lastTexts = ""
+        val seenDescs = LinkedHashSet<String>()
         while (tNow() - start < timeoutMs) {
             checkActive()
 
-            // 1) 反馈窗口：事件采集到的文本 + 新弹出的对话框窗口文本
             val winTexts = ArrayList<String>()
             for (t in collector.snapshot()) if (t !in winTexts) winTexts.add(t)
-            val newWin = newAlipayWindowTexts(beforeWindowIds)
-            if (newWin.isNotEmpty()) {
-                collector.addAll(newWin)
-                for (t in newWin) if (t !in winTexts) winTexts.add(t)
+            val scan = scanNewWindows(beforeWindowIds)
+            if (scan.descs.isNotEmpty()) seenDescs.addAll(scan.descs)
+            if (scan.texts.isNotEmpty()) {
+                collector.addAll(scan.texts)
+                for (t in scan.texts) if (t !in winTexts) winTexts.add(t)
             }
-            // 采集器里攒了太多条（不是弹窗该有的量）就当成页面切换，不用
+            // 一次收到太多条（不是 Toast / 弹窗该有的量）就不当反馈
             if (winTexts.size > 8) winTexts.clear()
 
-            // 2) 没收到反馈窗口文本时才退回整页对比
-            val fromFeedbackWindow = winTexts.isNotEmpty()
-            val fresh: List<String> = if (fromFeedbackWindow) winTexts else freshOutcome(beforeSet)
-
-            if (fresh.isNotEmpty()) {
-                val joined = fresh.joinToString(" | ")
+            if (winTexts.isNotEmpty()) {
+                val joined = winTexts.joinToString(" | ")
                 if (joined != lastTexts) {
                     lastTexts = joined
                     firstSeenAt = tNow()
                 }
                 if (SUCCESS_WORDS.any { joined.contains(it) }) {
                     pause(350)
-                    val after = if (fromFeedbackWindow) {
-                        val extra = ArrayList<String>()
-                        for (t in collector.snapshot()) if (t !in extra) extra.add(t)
-                        for (t in newAlipayWindowTexts(beforeWindowIds)) if (t !in extra) extra.add(t)
-                        if (extra.size in 1..8) extra else fresh
-                    } else {
-                        freshOutcome(beforeSet).ifEmpty { fresh }
-                    }
+                    val extra = ArrayList<String>()
+                    for (t in collector.snapshot()) if (t !in extra) extra.add(t)
+                    for (t in scanNewWindows(beforeWindowIds).texts) if (t !in extra) extra.add(t)
+                    val after = if (extra.size in 1..8) extra else winTexts
                     val detail = shortDetail(after.joinToString(" | "))
                     Logs.i(this, "    页面提示：$detail")
                     return RedeemResult(code, Status.SUCCESS, detail)
@@ -1388,7 +1365,7 @@ class RedeemAccessibilityService : AccessibilityService() {
                     Logs.i(this, "    页面提示：$detail")
                     return RedeemResult(code, Status.RISK, detail)
                 }
-                if (tNow() - firstSeenAt >= 1600) {
+                if (tNow() - firstSeenAt >= 1000) {
                     val detail = shortDetail(joined)
                     Logs.i(this, "    页面提示：$detail")
                     return RedeemResult(code, Status.FAIL, detail)
@@ -1397,119 +1374,78 @@ class RedeemAccessibilityService : AccessibilityService() {
                 lastTexts = ""
                 firstSeenAt = 0L
             }
-            pause(250)
+            pause(200)
         }
-        Logs.i(this, "    等了 ${timeoutMs / 1000} 秒，兑换反馈窗口没有出现任何提示")
+        val extraDesc = if (seenDescs.isEmpty()) "" else "（期间出现过新窗口：${seenDescs.joinToString("；")}）"
+        Logs.i(this, "    等了 ${timeoutMs / 1000} 秒，没有出现兑换反馈弹窗$extraDesc")
         try {
             autoDump("outcome:none")
         } catch (_: Throwable) {
         }
-        return RedeemResult(code, Status.UNKNOWN, "等了 ${timeoutMs / 1000} 秒，页面没有出现提示")
+        return RedeemResult(code, Status.UNKNOWN, "等了 ${timeoutMs / 1000} 秒，没有出现反馈提示")
     }
 
-    /**
-     * 提交前已存在的“支付宝窗口” id 集合（应用窗口 + 系统窗口都算：例如常驻的通知窗口），
-     * 用来识别提交后新弹出的窗口 —— 对话框窗口、Toast 窗口都行（Toast 在无障碍里是 TYPE_SYSTEM 系统窗口）。
-     */
-    private fun alipayWindowIds(): Set<Int> {
+    /** 提交前屏幕上已有的全部窗口 id（不分包名/类型；提交后出现“新 id 的窗口”就是反馈窗口） */
+    private fun allWindowIds(): Set<Int> {
         val out = HashSet<Int>()
         try {
-            windows?.forEach { w ->
-                try {
-                    if (w != null && w.root?.packageName?.toString() == ALIPAY_PKG) out.add(w.id)
-                } catch (_: Throwable) {
-                }
-            }
+            windows?.forEach { w -> if (w != null) out.add(w.id) }
         } catch (_: Throwable) {
         }
         return out
     }
 
+    private class WindowScan(val texts: List<String>, val descs: List<String>)
+
     /**
-     * 新弹出的支付宝窗口（提交前没有的 window id）里的可见文本，已过滤噪声，去重。
-     * 不限窗口类型：对话框可能是应用窗口，而 Toast（“该身份证今日兑换次数已达上限”“兑换失败…”）
-     * 在无障碍里是单独的系统窗口（TYPE_SYSTEM），以前只认 TYPE_APPLICATION 所以一直读不到。
+     * 扫描提交后“新出现”的窗口（Toast / 对话框窗口，不限包名与窗口类型）：
+     *  - window id 不在提交前的集合里、不是输入法键盘、不是星券助手自己的悬浮窗 → 反馈窗口候选；
+     *  - 读出其中的可见文字（已去重）；同时返回窗口描述（超时时写进日志，方便排查）。
+     * 不再按包名/窗口类型过滤状态栏或别的 App：提交前就存在的窗口 id 本来就不在“新窗口”里。
      */
-    private fun newAlipayWindowTexts(beforeWindowIds: Set<Int>): List<String> {
+    private fun scanNewWindows(beforeWindowIds: Set<Int>): WindowScan {
         val out = LinkedHashSet<String>()
+        val descs = ArrayList<String>()
         try {
             windows?.forEach { w ->
                 try {
                     if (w == null) return@forEach
                     if (w.id in beforeWindowIds) return@forEach
-                    val r = w.root ?: return@forEach
-                    if (r.packageName?.toString() != ALIPAY_PKG) return@forEach
+                    if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) return@forEach
+                    val r = w.root
+                    val pkg = try {
+                        r?.packageName?.toString().orEmpty()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    if (pkg == packageName) return@forEach
+                    descs.add("pkg=$pkg type=${w.type} root=${if (r == null) "null" else "ok"}")
+                    if (r == null) return@forEach
                     val nodes = ArrayList<AccessibilityNodeInfo>()
                     collectTree(r, nodes)
                     for (n in nodes) {
                         if (!isVisible(n)) continue
                         val t = nodeText(n)
-                        if (t.length >= 2 && !isOutcomeNoise(t)) out.add(t)
+                        if (t.length >= 2 && !isFeedbackStatic(t)) out.add(t)
                     }
                 } catch (_: Throwable) {
                 }
             }
         } catch (_: Throwable) {
         }
-        return ArrayList(out)
+        return WindowScan(ArrayList(out), descs)
     }
 
-    /** 提交后新出现、且不是页面静态按钮/输入框占位/加载中之类的文字 */
-    private fun freshOutcome(beforeSet: Set<String>): List<String> {
-        val fresh = collectTexts().filter { t ->
-            t.length >= 2 && t !in beforeSet && !isOutcomeNoise(t)
-        }
-        // 真正的兑换结果弹窗只会多出寥寥几条文字；一下子冒出十几条新文本 = 整个页面被换掉了（例如被切回首页），不是结果
-        if (fresh.size > 8) return emptyList()
-        return fresh
-    }
-
-    private fun isOutcomeNoise(t: String): Boolean {
+    /** 反馈弹窗 / Toast 里常见的按钮和静态文字（不是提示正文） */
+    private fun isFeedbackStatic(t: String): Boolean {
         val s = t.trim()
         if (s.length <= 1) return true
-        if (s in OUTCOME_NOISE) return true
-        if (s.contains("加载中") || s.contains("请稍候") || s.contains("兑换中") ||
-            s.contains("提交中") || s.contains("处理中")
-        ) return true
-        // 系统通知 / 状态栏 / 网速之类的噪声（不属于兑换结果弹窗；如「秒杀订阅提醒」）
-        if (s.contains("订阅提醒") || s.contains("秒杀订阅") || s.contains("KB/s") ||
-            s.contains("网速") || s.contains("实时网速")
-        ) return true
-        // 天气组件（如「晴 -2℃」）
-        if (s.contains("℃")) return true
-        // 无障碍把整页骨架拼成的一条长文本（如「首页 · 理财 · 视频 · 消息 · 我的 · 搜索框 · 信阳 · 晴 -2℃ · 更多操作 · 全部 · 天天秒杀…」）
-        if (s.split(" · ").size >= 3) return true
-        return false
+        return s in FEEDBACK_STATIC_WORDS
     }
 
     private fun shortDetail(joined: String): String {
         val s = joined.replace(" | ", " · ").trim()
         return if (s.length > 60) s.take(60) + "…" else s
-    }
-
-    /**
-     * 暂停恢复后：如果兑换结果的弹窗还停在屏幕上，直接按弹窗原文认出成功 / 风控（只认短文案，避免把说明文字当成结果）。
-     * 返回 null 表示当前屏幕上没有可识别的结果提示。
-     */
-    private fun outcomeOnScreenNow(): Pair<Status, String>? {
-        return try {
-            val texts = collectTexts()
-            val ok = texts.firstOrNull { t -> t.length <= 20 && SUCCESS_WORDS.any { t.contains(it) } }
-            if (ok != null) {
-                val detail = shortDetail(ok)
-                Logs.i(this, "    页面提示：$detail")
-                return Status.SUCCESS to detail
-            }
-            val risk = texts.firstOrNull { t -> t.length <= 20 && RISK_WORDS.any { t.contains(it) } }
-            if (risk != null) {
-                val detail = shortDetail(risk)
-                Logs.i(this, "    页面提示：$detail")
-                return Status.RISK to detail
-            }
-            null
-        } catch (_: Throwable) {
-            null
-        }
     }
 
     // ------------------------------------------------------------------ 弹窗
