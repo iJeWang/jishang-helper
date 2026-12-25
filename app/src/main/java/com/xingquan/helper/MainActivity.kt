@@ -92,6 +92,7 @@ class MainActivity : Activity() {
     private lateinit var codeRowsBox: LinearLayout
     private val codeRows = ArrayList<CodeRow>()
     private var lastCodeResultSig = ""
+    private var lastLogRaw: String? = null
 
     /** 兑换码表格的一行：左侧是输入框，右侧是结果徽标 + 原文小字 */
     private class CodeRow(val et: EditText, val tvBadge: TextView, val tvDetail: TextView)
@@ -677,8 +678,10 @@ class MainActivity : Activity() {
         val dlgLast = logDialogLast
         if (dlgTv != null) {
             val log = Prefs.getLogs(this)
-            val shown = if (log.isBlank()) "暂无日志" else log.lines().takeLast(80).joinToString("\n")
-            if (dlgTv.text.toString() != shown) dlgTv.text = shown
+            if (log != lastLogRaw) {
+                lastLogRaw = log
+                dlgTv.text = if (log.isBlank()) "暂无日志" else log.lines().takeLast(80).joinToString("\n")
+            }
 
             val last = Prefs.getLastResult(this)
             if (dlgLast != null) {
@@ -843,6 +846,7 @@ class MainActivity : Activity() {
 
         logDialogTv = tv
         logDialogLast = tvLast
+        lastLogRaw = null
         refreshLog()
 
         val dlg = AlertDialog.Builder(this)
@@ -1090,17 +1094,15 @@ class MainActivity : Activity() {
      */
     private fun refreshCodeResults() {
         if (!::codeRowsBox.isInitialized) return
-        val results = Prefs.getCodeResults(this)
+        // 先用原始字符串做签名比对：没变化就不解析、不碰界面（ticker 每 0.8 秒调用一次）
+        val raw = Prefs.getCodeResultsRaw(this)
         val sig = buildString {
             for (r in codeRows) append(r.et.text.toString().trim()).append('\u0001')
-            append("##")
-            results.forEach { (k, v) ->
-                append(k).append('=').append(v.status.name).append(':').append(v.time).append(':')
-                    .append(v.detail).append('\u0001')
-            }
+            append("##").append(raw)
         }
         if (sig == lastCodeResultSig) return
         lastCodeResultSig = sig
+        val results = Prefs.parseCodeResults(raw)
 
         val today = java.time.LocalDate.now()
         for (r in codeRows) {
