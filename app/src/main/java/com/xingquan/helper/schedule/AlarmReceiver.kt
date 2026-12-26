@@ -24,10 +24,10 @@ class AlarmReceiver : BroadcastReceiver() {
         if (svc == null) {
             if (AccessibilityUtil.isEnabled(app)) {
                 Logs.i(app, "无障碍服务已开启但尚未连接，无法自动领取")
-                Notifier.notify(app, "星券助手", "无障碍服务尚未连接，今天的自动领取没有执行。请打开星券助手，到 系统设置 → 无障碍 里把「星券助手」关闭再重新开启。")
+                Notifier.notify(app, "极赏助手", "无障碍服务尚未连接，今天的自动领取没有执行。请打开极赏助手，到 系统设置 → 无障碍 里把「极赏助手」关闭再重新开启。")
             } else {
                 Logs.i(app, "无障碍服务未开启，无法自动领取")
-                Notifier.notify(app, "星券助手", "无障碍服务未开启，今天的自动领取没有执行。请打开星券助手重新开启。")
+                Notifier.notify(app, "极赏助手", "无障碍服务未开启，今天的自动领取没有执行。请打开极赏助手重新开启。")
             }
             return
         }

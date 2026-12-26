@@ -616,7 +616,7 @@ class RedeemAccessibilityService : AccessibilityService() {
                 val summary = buildSummary(results, fatal)
                 Prefs.setLastResult(this, summary)
                 Logs.i(this, "===== 结束：$summary =====")
-                Notifier.notify(this, "星券助手 · 领取结果", summary)
+                Notifier.notify(this, "极赏助手 · 领取结果", summary)
             } catch (_: Throwable) {
             }
             syncFloating()
@@ -1265,7 +1265,7 @@ class RedeemAccessibilityService : AccessibilityService() {
                     }
                 }
                 pkg.isEmpty() -> "未知页面"
-                pkg == packageName -> "星券助手"
+                pkg == packageName -> "极赏助手"
                 isForeignApp(pkg) -> "其他应用（${appLabel(pkg)}）"
                 else -> "系统界面（$pkg）"
             }
@@ -1723,7 +1723,7 @@ class RedeemAccessibilityService : AccessibilityService() {
             Prefs.setUiDump(this, out)
         } catch (_: Throwable) {
         }
-        Logs.i(this, "已保存页面结构（$tag，${out.length} 字符）；可在星券助手右上角「⋮」→「复制诊断」")
+        Logs.i(this, "已保存页面结构（$tag，${out.length} 字符）；可在极赏助手右上角「⋮」→「复制诊断」")
         return out.length
     }
 

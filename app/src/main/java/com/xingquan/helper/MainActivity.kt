@@ -79,10 +79,10 @@ class MainActivity : Activity() {
         private const val REQ_NOTIFICATION = 42
 
         /** 「软件说明」里展示的仓库地址 */
-        private const val REPO_URL = "https://github.com/iJeWang/xingquan-helper"
+        private const val REPO_URL = "https://github.com/iJeWang/jishang-helper"
 
         /** 「从网络导入」的默认地址：仓库根目录的 codes.txt（每行一个兑换码，可带 # 注释） */
-        private const val DEFAULT_IMPORT_URL = "https://raw.githubusercontent.com/iJeWang/xingquan-helper/main/codes.txt"
+        private const val DEFAULT_IMPORT_URL = "https://raw.githubusercontent.com/iJeWang/jishang-helper/main/codes.txt"
     }
 
     private lateinit var etTime: EditText
@@ -301,7 +301,7 @@ class MainActivity : Activity() {
         }
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
-            text = "星券助手"
+            text = "极赏助手"
             textSize = 30f
             setTextColor(C_TEXT)
             typeface = Typeface.DEFAULT_BOLD
@@ -605,7 +605,7 @@ class MainActivity : Activity() {
             try {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             } catch (_: Throwable) {
-                toast("请到 系统设置 → 无障碍 中开启星券助手")
+                toast("请到 系统设置 → 无障碍 中开启极赏助手")
             }
         }
 
@@ -660,7 +660,7 @@ class MainActivity : Activity() {
                 try {
                     startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                 } catch (_: Throwable) {
-                    toast("请到 系统设置 → 电池 → 电池优化 中把星券助手设为「不优化」")
+                    toast("请到 系统设置 → 电池 → 电池优化 中把极赏助手设为「不优化」")
                 }
             }
         }
@@ -840,7 +840,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         titleRow.addView(TextView(this).apply {
-            text = "券"
+            text = "赏"
             textSize = 24f
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
@@ -849,7 +849,7 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginEnd = dp(12) })
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(this).apply {
-            text = "星券助手"
+            text = "极赏助手"
             textSize = 22f
             setTextColor(Color.WHITE)
             typeface = Typeface.DEFAULT_BOLD
@@ -921,8 +921,8 @@ class MainActivity : Activity() {
         addSection(
             C_WARN,
             "支付环境提示",
-            "若手机弹出「支付环境有风险 · 星券助手正在通过无障碍服务控制设备」：\n" +
-                "这是系统/支付保护的提示，点「去处理」→「设备受控状态检测」→ 找到「星券助手」→「信任此应用」即可。"
+            "若手机弹出「支付环境有风险 · 极赏助手正在通过无障碍服务控制设备」：\n" +
+                "这是系统/支付保护的提示，点「去处理」→「设备受控状态检测」→ 找到「极赏助手」→「信任此应用」即可。"
         )
         addSection(
             C_RED,
@@ -947,7 +947,7 @@ class MainActivity : Activity() {
             setOnClickListener {
                 try {
                     getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
-                        ClipData.newPlainText("星券助手仓库地址", REPO_URL)
+                        ClipData.newPlainText("极赏助手仓库地址", REPO_URL)
                     )
                     toast("已复制仓库地址")
                 } catch (_: Throwable) {
@@ -1418,7 +1418,7 @@ class MainActivity : Activity() {
             ""
         }
         val sb = StringBuilder()
-        sb.append("星券助手 v").append(ver).append(" / Android ").append(Build.VERSION.RELEASE)
+        sb.append("极赏助手 v").append(ver).append(" / Android ").append(Build.VERSION.RELEASE)
             .append(" / ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n')
         sb.append("===== 运行日志 =====\n")
         val logs = Prefs.getLogs(this)
@@ -1431,7 +1431,7 @@ class MainActivity : Activity() {
         }
         try {
             val cm = getSystemService(ClipboardManager::class.java)
-            cm?.setPrimaryClip(ClipData.newPlainText("星券助手诊断", sb.toString()))
+            cm?.setPrimaryClip(ClipData.newPlainText("极赏助手诊断", sb.toString()))
             toast(if (dump.isBlank()) "已复制日志（暂无页面结构）" else "已复制日志和页面结构，可直接粘贴发送")
         } catch (_: Throwable) {
             toast("复制失败，请长按日志手动复制")
@@ -1530,7 +1530,7 @@ class MainActivity : Activity() {
             try {
                 startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
             } catch (_: Throwable) {
-                toast("请到 系统设置 → 应用 → 特殊权限 → 显示在其他应用上层 中允许星券助手")
+                toast("请到 系统设置 → 应用 → 特殊权限 → 显示在其他应用上层 中允许极赏助手")
             }
         }
     }
@@ -1544,9 +1544,9 @@ class MainActivity : Activity() {
                 .setTitle(if (disconnected) "无障碍服务尚未连接" else "需要先开启无障碍服务")
                 .setMessage(
                     if (disconnected) {
-                        "系统里已开启星券助手的无障碍服务，但服务当前没有连接（可能被系统回收或刚更新过）。\n\n请到 系统设置 → 无障碍 → 已下载的服务 中找到「星券助手」，关闭后重新开启，再回到这里点「立即运行」。"
+                        "系统里已开启极赏助手的无障碍服务，但服务当前没有连接（可能被系统回收或刚更新过）。\n\n请到 系统设置 → 无障碍 → 已下载的服务 中找到「极赏助手」，关闭后重新开启，再回到这里点「立即运行」。"
                     } else {
-                        "星券助手通过系统的「无障碍服务」模拟点击来领取。\n\n请到 系统设置 → 无障碍 → 已下载的服务 中找到「星券助手」并开启，然后回到这里再点「立即运行」。"
+                        "极赏助手通过系统的「无障碍服务」模拟点击来领取。\n\n请到 系统设置 → 无障碍 → 已下载的服务 中找到「极赏助手」并开启，然后回到这里再点「立即运行」。"
                     }
                 )
                 .setPositiveButton(if (disconnected) "去设置" else "去开启") { _, _ ->

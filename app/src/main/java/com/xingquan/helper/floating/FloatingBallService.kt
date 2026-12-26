@@ -131,7 +131,7 @@ class FloatingBallService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notify)
-            .setContentTitle("星券助手 · 悬浮按钮已开启")
+            .setContentTitle("极赏助手 · 悬浮按钮已开启")
             .setContentText("点悬浮球可快速 开始 / 暂停 / 继续 / 停止")
             .setContentIntent(pi)
             .setOngoing(true)
@@ -201,12 +201,12 @@ class FloatingBallService : Service() {
         listOf(btnStart, btnPause, btnResume, btnStop, btnDump, btnHide).forEach { panel.addView(it) }
 
         ball = TextView(this).apply {
-            text = "券"
+            text = "赏"
             textSize = 16f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             typeface = Typeface.DEFAULT_BOLD
-            contentDescription = "星券助手悬浮按钮，点按展开开始 / 暂停 / 停止"
+            contentDescription = "极赏助手悬浮按钮，点按展开开始 / 暂停 / 停止"
             background = circle(C_PRIMARY)
             elevation = dp(6).toFloat()
         }
@@ -299,11 +299,11 @@ class FloatingBallService : Service() {
     private fun onStartClick() {
         val svc = RedeemAccessibilityService.instance
         if (svc == null) {
-            toast("请先打开「星券助手」并开启无障碍服务")
+            toast("请先打开「极赏助手」并开启无障碍服务")
             return
         }
         if (Prefs.getCodes(this).isEmpty()) {
-            toast("还没有配置兑换码，请先在星券助手里填写")
+            toast("还没有配置兑换码，请先在极赏助手里填写")
             return
         }
         panel.visibility = View.GONE
@@ -329,7 +329,7 @@ class FloatingBallService : Service() {
         syncState()
     }
 
-    /** 抓取当前屏幕（支付宝页面）的节点结构，保存后可在星券助手点「复制诊断」发出来 */
+    /** 抓取当前屏幕（支付宝页面）的节点结构，保存后可在极赏助手点「复制诊断」发出来 */
     private fun onDumpClick() {
         panel.visibility = View.GONE
         val svc = RedeemAccessibilityService.instance
@@ -346,7 +346,7 @@ class FloatingBallService : Service() {
             }
             handler.post {
                 if (len > 0) {
-                    toast("已抓取（$len 字符）：到星券助手右上角「⋮」→「运行日志」→「复制诊断」")
+                    toast("已抓取（$len 字符）：到极赏助手右上角「⋮」→「运行日志」→「复制诊断」")
                 } else {
                     toast("抓取失败，请确认无障碍服务已开启")
                 }
@@ -356,7 +356,7 @@ class FloatingBallService : Service() {
 
     private fun hideBall() {
         Prefs.setFloatingEnabled(this, false)
-        toast("已隐藏悬浮球，可在「星券助手」里重新开启")
+        toast("已隐藏悬浮球，可在「极赏助手」里重新开启")
         stopSelf()
     }
 
@@ -374,7 +374,7 @@ class FloatingBallService : Service() {
             when {
                 !running -> {
                     color = C_PRIMARY
-                    label = "券"
+                    label = "赏"
                 }
                 paused -> {
                     color = C_WARN
