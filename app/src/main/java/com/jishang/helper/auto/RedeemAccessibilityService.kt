@@ -37,9 +37,9 @@ import java.util.Locale
  *     （搜索页文字节点拿不到时，按 Tab 行下方的全宽可点区块位置点击小程序卡片）
  *  3. 依次对每个兑换码：点“兑换码”入口 → 填码 → 点兑换 → 检测成功界面记「兑换成功」，否则记「兑换失败」
  *
- * 关键约束（实测 OPPO / Android 17 踩过的坑）：
+ * 关键约束（实测 OPPO / Android 17、Meizu / Android 16 踩过的坑）：
  *  - 小程序右上角胶囊的“关闭”按钮 contentDescription 也叫“关闭”，所以只在极赏星球页面里点“关闭”，
- *    且顶部 160dp 以内（胶囊区）一律不点；
+ *    且顶部胶囊区（200dp 内，或与右上角“更多”同高的“关闭”）一律不点；
  *  - 支付宝首页的搜索框也是 EditText，所以要求当前页面带“兑换”语境才算兑换码输入框；
  *  - 只读支付宝自己窗口的文本（状态栏/悬浮球/别的应用不算）；
  *  - 只有在确认是支付宝深层页面时才按系统返回，绝不盲按（否则会把支付宝退出到桌面）；
@@ -64,7 +64,8 @@ class RedeemAccessibilityService : AccessibilityService() {
 
         /** “关闭”单独处理：小程序右上角胶囊也叫“关闭”，点它=退出小程序 */
         private val POPUP_CLOSE_TEXTS = listOf("关闭")
-        private const val CLOSE_MIN_Y_DP = 160
+        /** 顶部胶囊保护范围：不同 ROM 顶栏高度不同（Meizu Android 16 胶囊中心约 162dp） */
+        private const val CLOSE_MIN_Y_DP = 200
 
         private val ENTRY_KEYWORDS = listOf("兑换码")
         private val ENTRY_EXCLUDES = listOf("兑换记录", "兑换说明", "兑换成功", "兑换规则", "兑换须知")
@@ -151,6 +152,10 @@ class RedeemAccessibilityService : AccessibilityService() {
     @Volatile
     private var progressText = ""
 
+    /** 本次会话是否已经提示过“支付宝处于小窗/浮窗显示” */
+    @Volatile
+    private var floatingWindowNoted = false
+
     private var foreignStreak = 0
 
     // 仅会话线程访问的缓存
@@ -183,15 +188,20 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     fun resumeSession() {
         if (!running || !paused) return
-        // 若当前不在支付宝（用户切到了别的应用/桌面），先把支付宝切回前台再续跑
+        // 若当前不在支付宝（例如被暂停在别的应用/桌面）：先回桌面，
+        // 由主循环重新识别页面后再以全屏方式拉起支付宝；避免部分 ROM（Flyme 小窗）把浮窗状态带过来。
         try {
             val pkg = safeRoot()?.packageName?.toString() ?: ""
             if (pkg != ALIPAY_PKG) {
-                ignoreForeignUntil = SystemClock.uptimeMillis() + 5000
-                packageManager.getLaunchIntentForPackage(ALIPAY_PKG)?.let {
-                    it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(it)
-                    Logs.i(this, "已把支付宝切回前台，继续当前进度…")
+                val home = homePackageName()
+                val alreadyHome = home.isNotEmpty() && pkg == home
+                ignoreForeignUntil = SystemClock.uptimeMillis() + 12_000
+                if (!alreadyHome && pkg.isNotEmpty()) {
+                    try {
+                        performGlobalAction(GLOBAL_ACTION_HOME)
+                        Logs.i(this, "先回到桌面，稍后重新打开支付宝继续当前进度…")
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         } catch (_: Throwable) {
@@ -452,6 +462,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         progressText = ""
         foreignStreak = 0
         submittedCode = null
+        floatingWindowNoted = false
         running = true
         val myToken = SystemClock.uptimeMillis()
         token = myToken
@@ -794,6 +805,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         val uri = Uri.parse("alipays://platformapi/startapp?appId=$appId")
         val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
+            leaveOtherAppBeforeOpeningAlipay()
             startActivity(intent)
             Logs.i(this, "通过 AppID 拉起极赏星球：$appId")
             waitForAlipay(12_000) && waitForEntryAndClick(25_000)
@@ -812,6 +824,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         }
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         try {
+            leaveOtherAppBeforeOpeningAlipay()
             startActivity(launch)
         } catch (e: Throwable) {
             Logs.i(this, "打开支付宝失败：${e.message}")
@@ -882,7 +895,8 @@ class RedeemAccessibilityService : AccessibilityService() {
         var lastSubmitAt = 0L
         var resultsSince = 0L
         var attempts = 0
-        val deadline = tNow() + 16_000
+        val triedResultBlocks = HashSet<String>()
+        val deadline = tNow() + 30_000
         while (tNow() < deadline) {
             checkActive()
             val now = tNow()
@@ -908,21 +922,43 @@ class RedeemAccessibilityService : AccessibilityService() {
                     if (waitForEntryAndClick(20_000)) return true
                     return false
                 }
-                // 实测（OPPO / Android 17）：搜索结果页的文字没有暴露给无障碍，只能看到几个可点击的空白区块。
-                // 等 1.2 秒确认文字节点确实没有后，改为“点 Tab 行下方第一个全宽可点区块”的位置点击。
+                // 实测（OPPO / Android 17、Meizu / Android 16）：搜索结果文字不暴露给无障碍，
+                // 只能看到若干可点击的空白区块；按几何条件筛选候选卡片后逐个尝试，点错可返回重试。
                 if (now - resultsSince > 1200) {
-                    val tapped = tapSearchResultBlock()
-                    if (tapped) {
-                        Logs.i(this, "按位置点击了搜索结果卡片，等待进入…")
-                        pause(1600)
-                        if (waitForEntryAndClick(20_000)) return true
-                        Logs.i(this, "按位置点击后没有进入兑换码页")
-                        return false
+                    val allBlocks = candidateSearchResultBlocks()
+                    val candidates = allBlocks.filter { blockKey(it) !in triedResultBlocks }
+                    if (candidates.isNotEmpty()) {
+                        val first = candidates.first()
+                        triedResultBlocks.add(blockKey(first))
+                        val desc = allBlocks.joinToString("、") { "[${it.left},${it.top},${it.right},${it.bottom}]" }
+                        Logs.i(this, "结果页可点区块：$desc；点击 (${first.centerX()},${first.centerY()})")
+                        val tapped = tapPoint(first.centerX().toFloat(), first.centerY().toFloat())
+                        if (tapped) {
+                            Logs.i(this, "按位置点击了搜索结果卡片，等待进入…")
+                            pause(1600)
+                            if (!looksLikeResultsPage()) {
+                                if (waitForEntryAndClick(20_000)) return true
+                                // 点的可能不是小程序卡片：回到搜索结果页再试下一个候选
+                                if (currentTopPkg() == ALIPAY_PKG) {
+                                    val t2 = collectTexts()
+                                    if (!looksLikeAlipayHome(t2)) {
+                                        try {
+                                            performGlobalAction(GLOBAL_ACTION_BACK)
+                                        } catch (_: Throwable) {
+                                        }
+                                        pause(1200)
+                                        if (looksLikeResultsPage()) continue
+                                    }
+                                }
+                                Logs.i(this, "点击结果区块后没有进入兑换码页")
+                                return false
+                            }
+                            Logs.i(this, "点击该区块后仍在搜索结果页，尝试下一个候选")
+                        }
+                    } else if (now - resultsSince > 8000) {
+                        Logs.i(this, "结果页里没找到可点的「$PLANET」卡片")
+                        break
                     }
-                }
-                if (now - resultsSince > 8000) {
-                    Logs.i(this, "结果页里没找到可点的「$PLANET」卡片")
-                    break
                 }
             } else if (attempts == 0 || (attempts == 1 && now - lastSubmitAt > 4000)) {
                 // 还停在搜索输入页：提交一次；4 秒后仍在输入页才换一种方式重试一次（不会反复点）
@@ -957,15 +993,16 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 搜索结果页没有可用的文字节点时的兜底：
-     * 找出“分类 Tab 行下方、横向铺满屏幕的可点击区块”，按从上到下排序，
-     * 点第一个（实测就是「极赏星球 支付宝 小程序」卡片那一行；最上面的营销 Banner 区块 top=0 会被排除）。
+     * 搜索结果页没有可用的文字节点时的候选卡片：
+     * 找出“分类 Tab 行下方、横向居中且宽度至少占屏 72% 的可点击区块”（部分机型卡片左右各留约 10% 边距），
+     * 去重后优先选择高度 ≥ 72dp 的完整卡片（排除顶部筛选/标题条），再按从上到下排序；
+     * 第一个通常就是「极赏星球 支付宝 小程序」卡片。
      */
-    private fun tapSearchResultBlock(): Boolean {
+    private fun candidateSearchResultBlocks(): List<Rect> {
         val dm = resources.displayMetrics
         val w = dm.widthPixels
         val h = dm.heightPixels
-        if (w <= 0 || h <= 0) return false
+        if (w <= 0 || h <= 0) return emptyList()
         val nodes = alipayNodes()
         var tabsBottom = 0
         for (n in nodes) {
@@ -983,7 +1020,11 @@ class RedeemAccessibilityService : AccessibilityService() {
         }
         if (tabsBottom <= 0) tabsBottom = (h * 0.14).toInt()
 
-        val blocks = ArrayList<Rect>()
+        val minW = w * 0.72f
+        val centerTol = w * 0.08f
+        val minH = maxOf((h * 0.045).toInt(), dp(44))
+        val maxH = (h * 0.30).toInt()
+        val out = ArrayList<Rect>()
         for (n in nodes) {
             if (!isVisible(n) || !n.isClickable) continue
             val r = Rect()
@@ -992,25 +1033,19 @@ class RedeemAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 continue
             }
-            if (r.left > w * 0.05) continue
-            if (r.right < w * 0.95) continue
+            if (r.width() < minW) continue
+            if (Math.abs(r.centerX() - w / 2f) > centerTol) continue
             val hh = r.height()
             if (r.top < tabsBottom - 8) continue
-            if (hh < (h * 0.045).toInt() || hh > (h * 0.30).toInt()) continue
-            blocks.add(r)
+            if (hh < minH || hh > maxH) continue
+            if (out.any { Math.abs(it.top - r.top) < 14 && Math.abs(it.bottom - r.bottom) < 14 }) continue
+            out.add(r)
         }
-        if (blocks.isEmpty()) return false
-        blocks.sortBy { it.top }
-        val chosen = ArrayList<Rect>()
-        for (r in blocks) {
-            if (chosen.any { Math.abs(it.top - r.top) < 14 && Math.abs(it.bottom - r.bottom) < 14 }) continue
-            chosen.add(r)
-        }
-        val first = chosen.firstOrNull() ?: return false
-        val desc = chosen.joinToString("、") { "[${it.left},${it.top},${it.right},${it.bottom}]" }
-        Logs.i(this, "结果页可点区块（按从上到下）：$desc；点击第一个区块中心 (${first.centerX()},${first.centerY()})")
-        return tapPoint(first.centerX().toFloat(), first.centerY().toFloat())
+        val preferredH = dp(72)
+        return out.sortedWith(compareBy<Rect>({ if (it.height() < preferredH) 1 else 0 }, { it.top }))
     }
+
+    private fun blockKey(r: Rect): String = "${r.left},${r.top},${r.right},${r.bottom}"
 
     private fun tapPoint(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
@@ -1615,9 +1650,30 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     // ------------------------------------------------------------------ 弹窗
 
+    /** 判定“关闭”是否属于小程序右上角胶囊（与同高的“更多”等按钮相邻），点了会退出小程序 */
+    private fun isMiniProgramCapsuleClose(r: Rect, nodes: List<AccessibilityNodeInfo>): Boolean {
+        if (r.centerY() < dp(CLOSE_MIN_Y_DP)) return true
+        val w = resources.displayMetrics.widthPixels
+        if (w <= 0 || r.centerX() < w * 0.68f) return false
+        for (n in nodes) {
+            if (!isVisible(n)) continue
+            val t = nodeText(n).trim()
+            if (t != "更多" && t != "更多操作" && t != "…" && t != "...") continue
+            val mr = Rect()
+            try {
+                n.getBoundsInScreen(mr)
+            } catch (_: Throwable) {
+                continue
+            }
+            if (Math.abs(mr.centerY() - r.centerY()) <= dp(28)) return true
+        }
+        return false
+    }
+
     /**
      * 只在“极赏星球页面”语境里关闭弹窗。
-     * “关闭”特别处理：屏幕顶部 160dp 以内的是支付宝小程序的胶囊关闭按钮，点了会直接退出小程序回到首页！
+     * “关闭”特别处理：顶部胶囊区（含与右上角“更多”同高的“关闭”）是支付宝小程序胶囊关闭按钮，
+     * 点了会直接退出小程序回到首页，绝不点。
      */
     private fun dismissPopups() {
         // 已经在兑换码输入页（弹层里有输入框 + “兑换”按钮）时不再去点任何“关闭”，免得把兑换弹层关掉
@@ -1634,7 +1690,6 @@ class RedeemAccessibilityService : AccessibilityService() {
             visibleTexts.any { t -> CODE_PAGE_WORDS.any { t.contains(it) } }
         if (!inPlanet) return
 
-        val minCloseY = dp(CLOSE_MIN_Y_DP)
         for (n in nodes) {
             if (!isVisible(n)) continue
             val t = nodeText(n).trim()
@@ -1650,7 +1705,7 @@ class RedeemAccessibilityService : AccessibilityService() {
                 } catch (_: Throwable) {
                     continue
                 }
-                if (r.centerY() < minCloseY) continue // 顶部胶囊「关闭」= 退出小程序，绝不点
+                if (isMiniProgramCapsuleClose(r, nodes)) continue // 顶部胶囊「关闭」= 退出小程序，绝不点
                 Logs.i(this, "关闭弹窗：$t（y=${r.centerY()}px）")
             } else {
                 Logs.i(this, "关闭弹窗：$t")
@@ -1836,11 +1891,74 @@ class RedeemAccessibilityService : AccessibilityService() {
         ""
     }
 
+    /** 系统桌面（Launcher）包名 */
+    private fun homePackageName(): String = try {
+        val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        packageManager.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /**
+     * 启动支付宝前先回到桌面：部分 ROM（如 Flyme 的“小窗模式”）会在别的应用里启动另一个应用时
+     * 把它以浮窗/小窗打开，导致窗口宽度、状态栏/标题栏坐标全部与全屏不同（胶囊关闭误点、结果卡片找不到）。
+     * 从桌面启动则保持全屏；同时放宽误触检测的过渡时间，避免回桌面被当成“切到别的应用”。
+     */
+    private fun leaveOtherAppBeforeOpeningAlipay() {
+        try {
+            val pkg = currentTopPkg()
+            val home = homePackageName()
+            ignoreForeignUntil = SystemClock.uptimeMillis() + 12_000
+            if (home.isNotEmpty() && pkg.isNotEmpty() && pkg != home) {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+                Logs.i(this, "先回到桌面，再打开支付宝（避免被系统以小窗/浮窗方式打开）")
+                pause(650)
+            }
+        } catch (_: Throwable) {
+            ignoreForeignUntil = SystemClock.uptimeMillis() + 12_000
+        }
+    }
+
+    /** 支付宝窗口是否明显小于全屏（小窗/浮窗/分屏），用于日志提醒 */
+    private fun alipayFloatingWindowBounds(): Rect? {
+        try {
+            val dm = resources.displayMetrics
+            var hit: Rect? = null
+            windows?.forEach { w ->
+                if (w == null || hit != null) return@forEach
+                val r0 = try {
+                    w.root
+                } catch (_: Throwable) {
+                    null
+                } ?: return@forEach
+                val pkg = try {
+                    r0.packageName?.toString().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                if (pkg != ALIPAY_PKG) return@forEach
+                val r = Rect()
+                try {
+                    w.getBoundsInScreen(r)
+                } catch (_: Throwable) {
+                    return@forEach
+                }
+                if (r.width() > 0 && r.height() > 0 &&
+                    (r.width() < dm.widthPixels * 0.92f || r.height() < dm.heightPixels * 0.70f)
+                ) hit = r
+            }
+            return hit
+        } catch (_: Throwable) {
+            return null
+        }
+    }
+
     /** 把支付宝拉回前台（不会退回桌面） */
     private fun bringAlipayToFront(): Boolean {
         return try {
             val i = packageManager.getLaunchIntentForPackage(ALIPAY_PKG) ?: return false
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            leaveOtherAppBeforeOpeningAlipay()
             startActivity(i)
             true
         } catch (_: Throwable) {
@@ -2179,7 +2297,16 @@ class RedeemAccessibilityService : AccessibilityService() {
         while (tNow() < deadline) {
             checkActive()
             val pkg = safeRoot()?.packageName?.toString() ?: ""
-            if (pkg.contains("alipay", ignoreCase = true)) return true
+            if (pkg.contains("alipay", ignoreCase = true)) {
+                if (!floatingWindowNoted) {
+                    val fr = alipayFloatingWindowBounds()
+                    if (fr != null) {
+                        floatingWindowNoted = true
+                        Logs.i(this, "检测到支付宝以小窗/浮窗显示（${fr.width()}x${fr.height()}）；可能影响点击，建议关闭系统的小窗打开设置")
+                    }
+                }
+                return true
+            }
             pause(300)
         }
         return false
