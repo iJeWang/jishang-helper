@@ -43,7 +43,8 @@ object Prefs {
      * 返回去掉注释后的兑换码。
      */
     fun parseCodeLine(line: String): String? {
-        val s = line.trim()
+        // 去掉 Windows 记事本常见的 UTF-8 BOM，避免第一个兑换码带上不可见字符
+        val s = line.replace("\uFEFF", "").trim()
         if (s.isEmpty()) return null
         val cut = s.indexOfFirst { it == '#' || it == '＃' }
         val code = (if (cut >= 0) s.substring(0, cut) else s).trim()
@@ -100,9 +101,9 @@ object Prefs {
     fun setTimeText(ctx: Context, value: String) =
         sp(ctx).edit().putString(K_TIME, value).apply()
 
-    private val TIME_RE = Regex("^(\\d{1,2}):(\\d{2})(?::(\\d{2}))?$")
+    private val TIME_RE = Regex("^(\\d{1,2}):(\\d{1,2})(?::(\\d{1,2}))?$")
 
-    /** 解析 HH:mm 或 HH:mm:ss，返回 (时, 分, 秒)；格式非法返回 null */
+    /** 解析 H:m、HH:mm 或 HH:mm:ss，返回 (时, 分, 秒)；格式非法返回 null */
     fun parseTime(text: String): Triple<Int, Int, Int>? {
         val m = TIME_RE.matchEntire(text.trim()) ?: return null
         val h = m.groupValues[1].toInt()

@@ -35,7 +35,7 @@ import java.util.Locale
  *  1. 点亮屏幕 / 解除滑动锁
  *  2. 用 AppID 的 URL Scheme 直接拉起「极赏星球」小程序；失败则退回支付宝内搜索
  *     （搜索页文字节点拿不到时，按 Tab 行下方的全宽可点区块位置点击小程序卡片）
- *  3. 依次对每个兑换码：点“兑换码”入口 → 填码 → 点兑换 → 等弹窗提示并原样记录
+ *  3. 依次对每个兑换码：点“兑换码”入口 → 填码 → 点兑换 → 检测成功界面记「兑换成功」，否则记「兑换失败」
  *
  * 关键约束（实测 OPPO / Android 17 踩过的坑）：
  *  - 小程序右上角胶囊的“关闭”按钮 contentDescription 也叫“关闭”，所以只在极赏星球页面里点“关闭”，
@@ -101,6 +101,10 @@ class RedeemAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var worker: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
+
+    /** 会话超时看门狗回调：会话结束后移除，避免超时回调残留 */
+    @Volatile
+    private var timeoutTask: Runnable? = null
 
     @Volatile
     private var running = false
@@ -169,8 +173,9 @@ class RedeemAccessibilityService : AccessibilityService() {
             return
         }
         if (!paused) {
-            paused = true
+            // 先记暂停时刻再置位，确保其它线程看到 paused=true 时 pausedAt 已经有效
             pausedAt = SystemClock.uptimeMillis()
+            paused = true
             Logs.i(this, "⏸ 已暂停（悬浮按钮）")
             syncFloating()
         }
@@ -455,7 +460,8 @@ class RedeemAccessibilityService : AccessibilityService() {
         t.start()
         syncFloating()
         val deadlineAt = SystemClock.uptimeMillis() + SESSION_TIMEOUT_MS
-        val timeoutTask = object : Runnable {
+        timeoutTask?.let { mainHandler.removeCallbacks(it) }
+        val watchdog = object : Runnable {
             override fun run() {
                 if (!running || token != myToken) return
                 if (paused) {
@@ -472,7 +478,8 @@ class RedeemAccessibilityService : AccessibilityService() {
                 }
             }
         }
-        mainHandler.postDelayed(timeoutTask, SESSION_TIMEOUT_MS)
+        timeoutTask = watchdog
+        mainHandler.postDelayed(watchdog, SESSION_TIMEOUT_MS)
     }
 
     /**
@@ -523,7 +530,7 @@ class RedeemAccessibilityService : AccessibilityService() {
                         RedeemResult(code, Status.ERROR, e.message ?: e.javaClass.simpleName)
                     }
                     results.add(r)
-                    // 逐条落盘：App 的兑换码列表右侧会实时显示每个码的结果（成功/失败弹窗原文/优惠信息）
+                    // 逐条落盘：App 的兑换码列表右侧会实时显示每个码的结果（兑换成功 + 券名 / 兑换失败）
                     try {
                         Prefs.setCodeResult(this, CodeResult(r.code, r.status, r.detail, System.currentTimeMillis()))
                     } catch (_: Throwable) {
@@ -553,8 +560,8 @@ class RedeemAccessibilityService : AccessibilityService() {
                     // 暂停后恢复：之前那段等待的页面上下文已经失效（旧页面可能早被切走），先识别当前在哪，再重新进入兑换码页
                     val where = describeForeground()
                     if (submittedCode == code) {
-                        // 已经点过「兑换」但没等到结果：不再重复提交（避免重复兑换），直接记为「没有提示」
-                        val r = RedeemResult(code, Status.UNKNOWN, "提交后被暂停，没有等到结果")
+                        // 已经点过「兑换」但没等到成功界面：不再重复提交（避免重复兑换），按未检测到成功界面记为兑换失败
+                        val r = RedeemResult(code, Status.FAIL, "兑换失败")
                         Logs.i(this, "↻ 已恢复执行（当前：$where）。本码已点过「兑换」被暂停打断，记为：${r.status.label}（${r.detail}）")
                         results.add(r)
                         try {
@@ -603,6 +610,8 @@ class RedeemAccessibilityService : AccessibilityService() {
             paused = false
             running = false
             worker = null
+            timeoutTask?.let { mainHandler.removeCallbacks(it) }
+            timeoutTask = null
             try {
                 val summary = buildSummary(results, fatal)
                 Prefs.setLastResult(this, summary)
@@ -747,7 +756,7 @@ class RedeemAccessibilityService : AccessibilityService() {
             Logs.i(this, "拉起解锁界面失败：${e.message}")
         }
         val deadline = tNow() + 10_000L
-        while (km.isKeyguardLocked && SystemClock.uptimeMillis() < deadline) {
+        while (km.isKeyguardLocked && tNow() < deadline) {
             checkActive()
             pause(300)
         }
@@ -1210,7 +1219,7 @@ class RedeemAccessibilityService : AccessibilityService() {
             val clicked = clickNode(submit)
             collector.note("提交点击=${if (clicked) "ok" else "失败"}；提交前窗口 ${beforeWindowIds.size} 个")
             submittedCode = code
-            // 4) 等“兑换反馈窗口”（支付宝 Toast / 新弹出的支付宝窗口）里的提示
+            // 4) 等待结果：优先轮询成功页，同时兼容可读的反馈窗口 / Toast
             return waitOutcome(code, 5_000, collector, beforeWindowIds)
         } finally {
             outcomeCollector = null
@@ -1364,13 +1373,11 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 提交后只读「兑换反馈窗口」——只认“真正的反馈窗口”：支付宝的 Toast / 播报事件、支付宝提交后新弹出的对话框窗口。
-     * 同一窗口里的页面文字（“兑换中...”“秒杀订阅提醒”这类加载/轮播文字）、系统剪贴板提示、状态栏等一律不算（也不算候选）。
-     * 判定：
-     *  - 等待期内出现“兑换成功 / 已存入…” → 成功（detail = 弹窗原文；稍等 0.35 秒再收一次，把晚渲染的券信息带上）
-     *  - 出现安全验证类文字 → 触发验证（停止后续兑换）
-     *  - 否则等到 5 秒结束：取最后一批到达的反馈文字（最后一次弹窗 / Toast 的原文）当“未成功”的提示原文
-     *  - 5 秒内没收到任何反馈窗口的文字 → 返回“没有提示”，并把期间收到的全部事件写进日志（诊断）
+     * 提交后等待兑换结果：
+     *  - 成功界面在同一个支付宝窗口内切换（“兑换成功 / 已存入「我的卡包」/ 去查看 / 再次兑换”），
+     *    直接轮询当前页面的无障碍文字，读到成功界面即记为「兑换成功」，并带上券名等信息；
+     *  - 仍然兼容可读取的 Toast / 新弹窗反馈（其它机型/版本上能读到文字时，用于识别风控或上限原因）；
+     *  - 等到超时仍未出现成功界面 → 记为「兑换失败」（读不到成功按钮即视为未成功）。
      */
     private fun waitOutcome(
         code: String,
@@ -1381,6 +1388,14 @@ class RedeemAccessibilityService : AccessibilityService() {
         val start = tNow()
         while (tNow() - start < timeoutMs) {
             checkActive()
+            // 1) 成功界面（页面内切换）：无障碍可读，优先检测
+            val success = detectSuccessPage(code)
+            if (success != null) {
+                Logs.i(this, "    页面提示：${success.detail}")
+                Logs.i(this, "    诊断：${dbgLine(collector)}")
+                return success
+            }
+            // 2) 兼容可读取的 Toast / 新弹出的支付宝窗口
             val scan = scanNewWindows(beforeWindowIds)
             if (scan.texts.isNotEmpty()) collector.addAll(scan.texts)
             val all = collector.snapshot()
@@ -1408,17 +1423,120 @@ class RedeemAccessibilityService : AccessibilityService() {
         }
         val burst = collector.lastBurst()
         if (burst.isNotEmpty()) {
-            val detail = shortDetail(burst.joinToString(" | "))
-            Logs.i(this, "    页面提示：$detail")
+            val burstText = burst.joinToString(" | ")
+            Logs.i(this, "    等待超时，未检测到兑换成功界面；可读提示：${shortDetail(burstText)}")
             Logs.i(this, "    诊断：${dbgLine(collector)}")
+            // 可读的硬上限提示保留原文（便于停止后续尝试）；其它情况统一记为「兑换失败」
+            val detail = if (isHardLimit(burstText)) shortDetail(burstText) else "兑换失败"
             return RedeemResult(code, Status.FAIL, detail)
         }
-        Logs.i(this, "    等了 ${timeoutMs / 1000} 秒，没有出现兑换反馈弹窗；${dbgLine(collector)}")
+        Logs.i(this, "    等了 ${timeoutMs / 1000} 秒，未检测到兑换成功界面，记为兑换失败；${dbgLine(collector)}")
         try {
-            autoDump("outcome:none")
+            autoDump("outcome:fail")
         } catch (_: Throwable) {
         }
-        return RedeemResult(code, Status.UNKNOWN, "等了 ${timeoutMs / 1000} 秒，没有出现反馈提示")
+        return RedeemResult(code, Status.FAIL, "兑换失败")
+    }
+
+    /**
+     * 读取当前页面是否已出现「兑换成功」界面（同一窗口内切换，文字无障碍可读）：
+     * 特征：“兑换成功 / 已存入… / 我的卡包 / 去查看 / 再次兑换”。
+     * 读到成功界面 → 兑换成功；详情只记录券名（成功弹层里的券名原文），不混入首页/轮播等无关文字。
+     * 注意：实测「去查看」打开的券详情页是支付宝原生自绘页面，无障碍只暴露“返回”按钮，
+     * 优惠信息（满减/面额）和过期时间都读不到，因此不记录这些字段。
+     */
+    private fun detectSuccessPage(code: String): RedeemResult? {
+        val nodes = try {
+            alipayNodes().filter { isVisible(it) }
+        } catch (_: Throwable) {
+            return null
+        }
+        if (nodes.isEmpty()) return null
+        val successNode = nodes.firstOrNull { n -> SUCCESS_WORDS.any { nodeText(n).contains(it) } }
+        val againNode = nodes.firstOrNull { nodeText(it) == "再次兑换" }
+        val viewNode = nodes.firstOrNull { n ->
+            val t = nodeText(n)
+            t == "去查看" || t.contains("查看优惠券")
+        }
+        val hasCardbag = nodes.any { nodeText(it).contains("我的卡包") }
+        val detected = (successNode != null && (againNode != null || viewNode != null || hasCardbag)) ||
+            (againNode != null && viewNode != null)
+        if (!detected) return null
+        // 等成功页的优惠券卡片渲染完再取文字
+        pause(250)
+        val fresh = try {
+            alipayNodes().filter { isVisible(it) }
+        } catch (_: Throwable) {
+            nodes
+        }
+        val titleNode = fresh.firstOrNull { n -> SUCCESS_WORDS.any { nodeText(n).contains(it) } }
+        val againFresh = fresh.firstOrNull { nodeText(it) == "再次兑换" }
+        val container = if (titleNode != null) findSuccessContainer(titleNode, againFresh != null) else null
+        val sheetNodes: List<AccessibilityNodeInfo> = if (container != null) {
+            val list = ArrayList<AccessibilityNodeInfo>()
+            collectTree(container, list)
+            list
+        } else {
+            fresh
+        }
+        val skip = setOf("去查看", "再次兑换", "兑换说明", "兑换记录", "优惠", "关闭", "确定", "查看优惠券")
+        val sheetTexts = LinkedHashSet<String>()
+        for (n in sheetNodes) {
+            if (!isVisible(n)) continue
+            val t = nodeText(n)
+            if (t.length < 2) continue
+            if (t in skip) continue
+            if (container == null) {
+                // 找不到弹层容器时的兜底：只保留与成功/卡包/优惠券相关的文字，避免混入首页背景
+                val keep = SUCCESS_WORDS.any { t.contains(it) } || t.contains("卡包") || t.contains("券") ||
+                    t.contains("优惠") || t.contains("红包") || t.contains("领取") || t.contains("获得")
+                if (!keep) continue
+            }
+            sheetTexts.add(t)
+        }
+        // 券名：成功弹层里除状态文字/存储提示以外的文字（实测成功页只有券名这一条）
+        val couponName = sheetTexts.firstOrNull { t ->
+            SUCCESS_WORDS.none { t.contains(it) } && !t.contains("已存入") && !t.contains("卡包") &&
+                !t.contains("兑换成功") && !t.contains("已放入") && !t.contains("恭喜")
+        } ?: ""
+        val detail = couponName.ifBlank { "兑换成功" }
+        return RedeemResult(code, Status.SUCCESS, detail)
+    }
+
+    /**
+     * 从成功标题节点向上找“成功弹层”容器：第一个满足「高度不超过屏幕 80%、子树包含再次兑换（或至少多个文字）」的祖先。
+     * 用于只读取弹层内的文字，避免把背后首页的内容（eBay 券、轮播文字等）混进结果详情。
+     */
+    private fun findSuccessContainer(titleNode: AccessibilityNodeInfo, hasAgain: Boolean): AccessibilityNodeInfo? {
+        var cur: AccessibilityNodeInfo? = try {
+            titleNode.parent
+        } catch (_: Throwable) {
+            null
+        }
+        var depth = 0
+        val maxH = (resources.displayMetrics.heightPixels * 0.8f).toInt()
+        while (cur != null && depth < 10) {
+            val r = Rect()
+            val ok = try {
+                cur.getBoundsInScreen(r)
+                r.height() in 1..maxH
+            } catch (_: Throwable) {
+                false
+            }
+            if (ok) {
+                val sub = ArrayList<AccessibilityNodeInfo>()
+                collectTree(cur, sub)
+                val containsAgain = !hasAgain || sub.any { nodeText(it) == "再次兑换" }
+                if (containsAgain && sub.size > 1) return cur
+            }
+            cur = try {
+                cur.parent
+            } catch (_: Throwable) {
+                null
+            }
+            depth++
+        }
+        return null
     }
 
     /** 等待结果期间收到的事件摘要（诊断用，最多最近 10 条） */

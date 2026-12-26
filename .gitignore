@@ -6,8 +6,12 @@ build/
 app/build/
 captures/
 .DS_Store
+.workbuddy/
 
 # 本地签名与打包产物（不上传仓库）
 keystore/
 *.apk
 *.zip
+
+# Gradle Wrapper 的二进制包（README：首次构建前用 gradle wrapper 生成）
+gradle/wrapper/gradle-wrapper.jar

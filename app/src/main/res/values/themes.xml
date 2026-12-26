@@ -6,7 +6,8 @@
         <item name="android:colorAccent">@color/primary</item>
         <item name="android:windowBackground">@color/page_bg</item>
         <item name="android:statusBarColor">@color/primary_dark</item>
-        <item name="android:navigationBarColor">@color/page_bg</item>
+        <!-- Android 8.0 不支持深色导航栏图标，用深色背景保证白色图标可见；8.1+ 在 values-v27 里改为浅底深图标 -->
+        <item name="android:navigationBarColor">@color/primary_dark</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">星券助手</string>
-    <string name="accessibility_desc">用于在支付宝「极赏星球」小程序中自动点击“兑换码”入口、填入你保存的兑换码并领取优惠券。仅在你设定的每日定时或手动点击“立即运行”时执行；不会读取或上传其他内容。</string>
+    <string name="accessibility_desc">用于在支付宝「极赏星球」小程序中自动点击“兑换码”入口、填入你保存的兑换码并领取优惠券。仅在你设定的每日定时、手动点击“立即运行”或悬浮按钮“开始”时执行；读取的页面文字只保存在本机用于判断流程和记录结果，不会上传。</string>
 </resources>

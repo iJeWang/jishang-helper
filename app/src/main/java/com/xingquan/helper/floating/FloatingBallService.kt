@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -44,6 +45,9 @@ class FloatingBallService : Service() {
 
         private const val CHANNEL_ID = "floating"
         private const val NOTIFY_ID = 3001
+        private const val BALL_SIZE_DP = 48
+        /** 展开面板约占高度：6 个按钮 ×(38+5) + 上下内边距 12 + 与球间距 6 ≈ 276dp，留一点余量 */
+        private const val PANEL_RESERVE_DP = 286
 
         private const val C_PRIMARY = 0xFF4F46E5.toInt()
         private const val C_OK = 0xFF16A34A.toInt()
@@ -56,6 +60,7 @@ class FloatingBallService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var wm: WindowManager? = null
+    private var windowParams: WindowManager.LayoutParams? = null
     private lateinit var root: LinearLayout
     private lateinit var ball: TextView
     private lateinit var panel: LinearLayout
@@ -86,7 +91,23 @@ class FloatingBallService : Service() {
             if (::root.isInitialized) wm?.removeView(root)
         } catch (_: Throwable) {
         }
+        windowParams = null
         super.onDestroy()
+    }
+
+    /** 旋转屏幕 / 折叠屏展开或合上后，把悬浮窗重新夹回新屏幕范围内，避免跑到屏幕外点不到 */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val manager = wm ?: return
+        val params = windowParams ?: return
+        if (!::root.isInitialized) return
+        val dm = resources.displayMetrics
+        params.x = params.x.coerceIn(0, (dm.widthPixels - dp(48)).coerceAtLeast(0))
+        params.y = params.y.coerceIn(0, (dm.heightPixels - dp(48) - dp(PANEL_RESERVE_DP)).coerceAtLeast(0))
+        try {
+            manager.updateViewLayout(root, params)
+        } catch (_: Throwable) {
+        }
     }
 
     // ------------------------------------------------------------------ 通知
@@ -161,8 +182,8 @@ class FloatingBallService : Service() {
         val metrics = resources.displayMetrics
         val sw = metrics.widthPixels
         val sh = metrics.heightPixels
-        val ballSize = dp(48)
-        val panelReserve = dp(210)
+        val ballSize = dp(BALL_SIZE_DP)
+        val panelReserve = dp(PANEL_RESERVE_DP)
 
         panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -185,6 +206,7 @@ class FloatingBallService : Service() {
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             typeface = Typeface.DEFAULT_BOLD
+            contentDescription = "星券助手悬浮按钮，点按展开开始 / 暂停 / 停止"
             background = circle(C_PRIMARY)
             elevation = dp(6).toFloat()
         }
@@ -216,6 +238,7 @@ class FloatingBallService : Service() {
             y = if (sy in 0..maxY) sy else (sh * 0.35f).toInt().coerceIn(0, maxY)
         }
         windowManager.addView(root, params)
+        windowParams = params
 
         // 拖动 + 点按
         val slop = dp(6)
@@ -239,8 +262,10 @@ class FloatingBallService : Service() {
                     val dy = ev.rawY - downRawY
                     if (Math.abs(dx) > slop || Math.abs(dy) > slop) moved = true
                     if (moved) {
-                        val maxX = (sw - ballSize).coerceAtLeast(0)
-                        val maxY = (sh - ballSize - panelReserve).coerceAtLeast(0)
+                        // 每次拖动都按当前屏幕尺寸夹取，旋转 / 折叠屏展开后仍然有效
+                        val dm = resources.displayMetrics
+                        val maxX = (dm.widthPixels - ballSize).coerceAtLeast(0)
+                        val maxY = (dm.heightPixels - ballSize - panelReserve).coerceAtLeast(0)
                         params.x = (startX + dx).toInt().coerceIn(0, maxX)
                         params.y = (startY + dy).toInt().coerceIn(0, maxY)
                         try {
@@ -321,7 +346,7 @@ class FloatingBallService : Service() {
             }
             handler.post {
                 if (len > 0) {
-                    toast("已抓取（$len 字符）：到星券助手右上角「⋮」→「复制诊断」")
+                    toast("已抓取（$len 字符）：到星券助手右上角「⋮」→「运行日志」→「复制诊断」")
                 } else {
                     toast("抓取失败，请确认无障碍服务已开启")
                 }
