@@ -201,7 +201,7 @@
 
 ### 反馈问题（Issues 模板）
 
-在 [Issues](https://github.com/iJeWang/jishang-helper/issues) 新建 Issue 时请写明：
+在 [Issues](https://github.com/iJeWang/jishang-helper/issues)（或直接[选择「问题反馈」模板新建](https://github.com/iJeWang/jishang-helper/issues/new?template=bug_report.md)）新建 Issue 时请写明：
 
 1. 手机型号、Android 版本、支付宝版本、极赏助手版本（软件说明里可见）；
 2. 问题现象与复现步骤（例如：卡在哪个页面、表格里显示什么结果）；
