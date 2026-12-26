@@ -1,4 +1,4 @@
-package com.xingquan.helper.auto
+package com.jishang.helper.auto
 
 import android.app.Activity
 import android.app.KeyguardManager

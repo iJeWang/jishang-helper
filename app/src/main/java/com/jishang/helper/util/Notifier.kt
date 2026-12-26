@@ -1,4 +1,4 @@
-package com.xingquan.helper.util
+package com.jishang.helper.util
 
 import android.Manifest
 import android.app.Notification
@@ -9,8 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
-import com.xingquan.helper.MainActivity
-import com.xingquan.helper.R
+import com.jishang.helper.MainActivity
+import com.jishang.helper.R
 
 object Notifier {
     const val CHANNEL_ID = "result"

@@ -4,14 +4,14 @@ plugins {
 }
 
 // 本地个人签名：keystore 不随仓库上传；缺失时 assembleRelease 产出未签名包
-val releaseKeystore = rootProject.file("keystore/xingquan.jks")
+val releaseKeystore = rootProject.file("keystore/jishang.jks")
 
 android {
-    namespace = "com.xingquan.helper"
+    namespace = "com.jishang.helper"
     compileSdk = 33
 
     defaultConfig {
-        applicationId = "com.xingquan.helper"
+        applicationId = "com.jishang.helper"
         minSdk = 26
         targetSdk = 33
         versionCode = 1
@@ -22,9 +22,9 @@ android {
         create("release") {
             if (releaseKeystore.exists()) {
                 storeFile = releaseKeystore
-                storePassword = "xingquan123"
-                keyAlias = "xingquan"
-                keyPassword = "xingquan123"
+                storePassword = "jishang123"
+                keyAlias = "jishang"
+                keyPassword = "jishang123"
             }
         }
     }

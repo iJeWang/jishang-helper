@@ -1,7 +1,7 @@
-package com.xingquan.helper
+package com.jishang.helper
 
 import android.app.Application
-import com.xingquan.helper.util.Notifier
+import com.jishang.helper.util.Notifier
 
 class App : Application() {
     override fun onCreate() {

@@ -1,7 +1,7 @@
-package com.xingquan.helper.util
+package com.jishang.helper.util
 
 import android.content.Context
-import com.xingquan.helper.data.Prefs
+import com.jishang.helper.data.Prefs
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 

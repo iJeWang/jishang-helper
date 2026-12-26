@@ -1,10 +1,10 @@
-package com.xingquan.helper.util
+package com.jishang.helper.util
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ComponentName
 import android.content.Context
 import android.view.accessibility.AccessibilityManager
-import com.xingquan.helper.auto.RedeemAccessibilityService
+import com.jishang.helper.auto.RedeemAccessibilityService
 
 object AccessibilityUtil {
     /** 极赏助手的无障碍服务是否已在系统设置中开启 */

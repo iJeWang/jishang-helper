@@ -1,4 +1,4 @@
-package com.xingquan.helper.floating
+package com.jishang.helper.floating
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -24,10 +24,10 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import com.xingquan.helper.MainActivity
-import com.xingquan.helper.R
-import com.xingquan.helper.auto.RedeemAccessibilityService
-import com.xingquan.helper.data.Prefs
+import com.jishang.helper.MainActivity
+import com.jishang.helper.R
+import com.jishang.helper.auto.RedeemAccessibilityService
+import com.jishang.helper.data.Prefs
 
 /**
  * 悬浮控制球（需要「显示在其他应用上层」权限）：
@@ -351,7 +351,7 @@ class FloatingBallService : Service() {
                     toast("抓取失败，请确认无障碍服务已开启")
                 }
             }
-        }, "xq-dump").start()
+        }, "js-dump").start()
     }
 
     private fun hideBall() {

@@ -1,4 +1,4 @@
-package com.xingquan.helper.data
+package com.jishang.helper.data
 
 /**
  * 单个兑换码的执行结果分类：

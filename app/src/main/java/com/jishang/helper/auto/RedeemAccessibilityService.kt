@@ -1,4 +1,4 @@
-package com.xingquan.helper.auto
+package com.jishang.helper.auto
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
@@ -18,13 +18,13 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
-import com.xingquan.helper.data.CodeResult
-import com.xingquan.helper.data.Prefs
-import com.xingquan.helper.data.RedeemResult
-import com.xingquan.helper.data.Status
-import com.xingquan.helper.floating.FloatingBallService
-import com.xingquan.helper.util.Logs
-import com.xingquan.helper.util.Notifier
+import com.jishang.helper.data.CodeResult
+import com.jishang.helper.data.Prefs
+import com.jishang.helper.data.RedeemResult
+import com.jishang.helper.data.Status
+import com.jishang.helper.floating.FloatingBallService
+import com.jishang.helper.util.Logs
+import com.jishang.helper.util.Notifier
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -455,7 +455,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         running = true
         val myToken = SystemClock.uptimeMillis()
         token = myToken
-        val t = Thread({ runSession(trigger) }, "xq-redeem")
+        val t = Thread({ runSession(trigger) }, "js-redeem")
         worker = t
         t.start()
         syncFloating()
@@ -732,7 +732,7 @@ class RedeemAccessibilityService : AccessibilityService() {
                 PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
                     PowerManager.ACQUIRE_CAUSES_WAKEUP or
                     PowerManager.ON_AFTER_RELEASE,
-                "xingquan:redeem"
+                "jishang:redeem"
             )
             try {
                 wl.acquire(SESSION_TIMEOUT_MS)

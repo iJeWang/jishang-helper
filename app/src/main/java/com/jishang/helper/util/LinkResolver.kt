@@ -1,4 +1,4 @@
-package com.xingquan.helper.util
+package com.jishang.helper.util
 
 import java.io.ByteArrayOutputStream
 import java.io.InputStream

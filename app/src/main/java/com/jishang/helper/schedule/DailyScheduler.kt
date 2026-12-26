@@ -1,16 +1,16 @@
-package com.xingquan.helper.schedule
+package com.jishang.helper.schedule
 
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
-import com.xingquan.helper.data.Prefs
+import com.jishang.helper.data.Prefs
 import java.time.ZonedDateTime
 
 /** 每天定时：用 AlarmManager 精确到秒触发广播，触发后由无障碍服务执行领取。 */
 object DailyScheduler {
-    const val ACTION_DAILY = "com.xingquan.helper.action.DAILY_REDEEM"
+    const val ACTION_DAILY = "com.jishang.helper.action.DAILY_REDEEM"
     private const val REQUEST_CODE = 1001
 
     fun schedule(ctx: Context) {

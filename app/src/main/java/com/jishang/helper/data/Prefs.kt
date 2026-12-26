@@ -1,4 +1,4 @@
-package com.xingquan.helper.data
+package com.jishang.helper.data
 
 import android.content.Context
 import android.content.SharedPreferences
@@ -6,7 +6,7 @@ import java.net.URLDecoder
 
 /** 所有配置与日志都用 SharedPreferences 存在本机，不联网。 */
 object Prefs {
-    private const val NAME = "xingquan_prefs"
+    private const val NAME = "jishang_prefs"
     private const val K_CODES = "codes_raw"
     private const val K_APP_ID = "mini_app_id"
     private const val K_TIME = "daily_time"

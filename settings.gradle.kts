@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "XingQuanHelper"
+rootProject.name = "JiShangHelper"
 include(":app")

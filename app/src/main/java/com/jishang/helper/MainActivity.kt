@@ -1,4 +1,4 @@
-package com.xingquan.helper
+package com.jishang.helper
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -38,15 +38,16 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import com.xingquan.helper.auto.RedeemAccessibilityService
-import com.xingquan.helper.data.CodeResult
-import com.xingquan.helper.data.Prefs
-import com.xingquan.helper.data.Status
-import com.xingquan.helper.floating.FloatingBallService
-import com.xingquan.helper.schedule.DailyScheduler
-import com.xingquan.helper.util.AccessibilityUtil
-import com.xingquan.helper.util.LinkResolver
-import com.xingquan.helper.util.Notifier
+import com.jishang.helper.auto.RedeemAccessibilityService
+import com.jishang.helper.data.CodeResult
+import com.jishang.helper.data.Prefs
+import com.jishang.helper.data.Status
+import com.jishang.helper.floating.FloatingBallService
+import com.jishang.helper.schedule.DailyScheduler
+import com.jishang.helper.util.AccessibilityUtil
+import com.jishang.helper.util.LinkResolver
+import com.jishang.helper.util.Notifier
+import com.jishang.helper.util.UpdateChecker
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -59,7 +60,7 @@ import java.time.format.DateTimeFormatter
  *  - 进入方式（极赏星球 AppID 或分享链接）
  *  - 兑换码表格：左侧输入框 / 右侧同行显示该码结果（状态徽标 + 券名 + 日期）
  *  - 保存设置 / 立即运行
- *  - 右上角「⋮」菜单：运行日志（弹窗内含复制诊断 / 清空日志）/ 软件说明
+ *  - 右上角「⋮」菜单：运行日志（弹窗内含复制诊断 / 清空日志）/ 检测更新 / 软件说明
  */
 class MainActivity : Activity() {
 
@@ -119,6 +120,9 @@ class MainActivity : Activity() {
 
     @Volatile
     private var resolvingLink = false
+
+    @Volatile
+    private var checkingUpdate = false
 
     @Volatile
     private var importingCodes = false
@@ -783,11 +787,12 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ 右上角「更多」菜单
 
-    /** 点右上角 ⋮ 弹出的菜单：运行日志（弹窗里已有复制诊断 / 清空日志）/ 软件说明 */
+    /** 点右上角 ⋮ 弹出的菜单：运行日志（弹窗里已有复制诊断 / 清空日志）/ 检测更新 / 软件说明 */
     private fun showMoreMenu(anchor: View) {
         val pm = PopupMenu(this, anchor)
         pm.menu.add(0, 1, 0, "运行日志")
-        pm.menu.add(0, 2, 1, "软件说明")
+        pm.menu.add(0, 2, 1, "检测更新")
+        pm.menu.add(0, 3, 2, "软件说明")
         pm.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> {
@@ -795,6 +800,10 @@ class MainActivity : Activity() {
                     true
                 }
                 2 -> {
+                    checkForUpdate()
+                    true
+                }
+                3 -> {
                     showAboutDialog()
                     true
                 }
@@ -802,6 +811,94 @@ class MainActivity : Activity() {
             }
         }
         pm.show()
+    }
+
+    /** 当前安装包的 versionName（读不到时退回 0.0.0） */
+    private fun currentVersionName(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName?.takeIf { it.isNotBlank() } ?: "0.0.0"
+    } catch (_: Throwable) {
+        "0.0.0"
+    }
+
+    /** 检测更新：后台请求源仓库 GitHub Releases API，与当前版本比较 */
+    private fun checkForUpdate() {
+        if (checkingUpdate) {
+            toast("正在检查更新，请稍候…")
+            return
+        }
+        checkingUpdate = true
+        toast("正在检查更新…")
+        val current = currentVersionName()
+        Thread({
+            var info: UpdateChecker.ReleaseInfo? = null
+            var err: String? = null
+            try {
+                info = UpdateChecker.fetchLatest()
+            } catch (e: Throwable) {
+                err = e.message ?: e.javaClass.simpleName
+            }
+            runOnUiThread {
+                checkingUpdate = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val latest = info
+                if (latest != null) {
+                    if (UpdateChecker.isNewer(latest.version, current)) {
+                        showUpdateAvailableDialog(latest, current)
+                    } else {
+                        toast("已是最新版本 v$current")
+                    }
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("检查更新失败")
+                        .setMessage(
+                            "无法从源仓库获取最新版本：${err ?: "未知错误"}\n\n" +
+                                "请检查网络后重试，或前往 Releases 页面手动查看。"
+                        )
+                        .setPositiveButton("打开 Releases") { _, _ -> openExternalUrl(UpdateChecker.RELEASES_URL) }
+                        .setNegativeButton("关闭", null)
+                        .show()
+                }
+            }
+        }, "js-update-check").start()
+    }
+
+    /** 有新版本时的弹窗：显示版本号与 Release 更新说明，可前往下载 APK */
+    private fun showUpdateAvailableDialog(info: UpdateChecker.ReleaseInfo, current: String) {
+        val notes = info.notes.trim()
+        val shownNotes = if (notes.length > 1200) notes.take(1200) + "\n…" else notes
+        val msg = buildString {
+            append("当前版本：v").append(current).append('\n')
+            append("最新版本：").append(info.tagName).append("\n")
+            if (shownNotes.isNotEmpty()) append('\n').append(shownNotes)
+            else append("\n发现新版本，建议前往下载安装。")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("发现新版本 ${info.tagName}")
+            .setMessage(msg)
+            .setPositiveButton("前往下载") { _, _ -> openExternalUrl(info.apkUrl) }
+            .setNeutralButton("发布页") { _, _ -> openExternalUrl(info.pageUrl) }
+            .setNegativeButton("稍后", null)
+            .show()
+    }
+
+    /** 用浏览器打开外部链接；没有浏览器时把地址复制到剪贴板 */
+    private fun openExternalUrl(url: String) {
+        if (url.isBlank()) {
+            toast("下载地址为空")
+            return
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Throwable) {
+            try {
+                getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
+                    ClipData.newPlainText("极赏助手更新地址", url)
+                )
+                toast("无法打开浏览器，下载地址已复制到剪贴板")
+            } catch (_: Throwable) {
+                toast("无法打开下载地址")
+            }
+        }
     }
 
     /** 软件说明：版本信息 / 数据与联网 / 支付环境提示 / 风险提示 / 版权声明 / 仓库地址（重新设计的卡片式弹窗） */
@@ -915,7 +1012,7 @@ class MainActivity : Activity() {
             C_OK,
             "数据与联网",
             "· 配置、日志与兑换结果只保存在本机，不会上传。\n" +
-                "· 仅两种操作会联网：粘贴分享链接解析 AppID、「从网络导入兑换码」。\n" +
+                "· 仅三种操作会联网：粘贴分享链接解析 AppID、「从网络导入兑换码」、「检测更新」。\n" +
                 "· 请仅用于个人账号的日常领券，若触发安全验证请停止使用。"
         )
         addSection(
@@ -1298,7 +1395,7 @@ class MainActivity : Activity() {
                 }
                 confirmImport(list)
             }
-        }, "xq-import-codes").start()
+        }, "js-import-codes").start()
     }
 
     /** 下载到兑换码后确认：替换当前列表，或追加到末尾 */
@@ -1484,7 +1581,7 @@ class MainActivity : Activity() {
                     toast("解析失败：$msg（也可清空此栏，改用支付宝搜索方式）")
                 }
             }
-        }, "xq-resolve-link").start()
+        }, "js-resolve-link").start()
         return false
     }
 

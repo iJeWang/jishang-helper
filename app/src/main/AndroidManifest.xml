@@ -12,7 +12,7 @@
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <!-- 引导用户把 App 加入电池优化白名单 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <!-- 仅用于联网解析分享短链里的 AppID（其余功能完全不联网） -->
+    <!-- 仅用于联网解析分享短链里的 AppID、从网络导入兑换码、检测更新（其余功能完全不联网） -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 悬浮控制按钮：显示在其他应用上层 + 前台服务保活 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />

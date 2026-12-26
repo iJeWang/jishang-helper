@@ -1,4 +1,4 @@
-package com.xingquan.helper.schedule
+package com.jishang.helper.schedule
 
 import android.content.BroadcastReceiver
 import android.content.Context

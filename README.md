@@ -2,12 +2,12 @@
 
 一个纯 Kotlin 原生实现的 Android 个人自用小工具：**每天定时打开支付宝「极赏星球」小程序 → 点「兑换码」→ 填入兑换码 → 领取优惠券**，完成后发系统通知。
 
-- 当前版本：**v1.0.0**（`versionCode 1`）　应用包名：`com.xingquan.helper`（早期内部命名沿用，便于覆盖升级并保留本机配置）
+- 当前版本：**v1.0.0**（`versionCode 1`）　应用包名：`com.jishang.helper`（全新包名；如曾安装过旧测试版请先卸载，首次安装需重新配置）
 - 最低系统：Android 8.0（API 26）　targetSdk 33
-- 仓库地址：<https://github.com/iJeWang/jishang-helper>（原名 `xingquan-helper` / 星券助手，旧链接会自动跳转）
+- 仓库地址：<https://github.com/iJeWang/jishang-helper>
 - **下载安装**：[Releases 最新版 APK](https://github.com/iJeWang/jishang-helper/releases/latest)
 - 技术栈：Kotlin + Android Framework（`AccessibilityService` + `AlarmManager` + `WindowManager` 悬浮窗 + `Notification`），**零第三方依赖，无 AndroidX、无 Compose、无 OCR**
-- 数据只存本机（`allowBackup=false`）；只有粘贴分享短链（解析 AppID）和「从网络导入兑换码」时才联网
+- 数据只存本机（`allowBackup=false`）；只有粘贴分享短链（解析 AppID）、「从网络导入兑换码」和「检测更新」时才联网
 
 ---
 
@@ -17,7 +17,7 @@
 2. 在手机上允许「安装未知来源应用」，安装后桌面显示**极赏助手**（蓝紫色星球图标）。
 3. 首次打开按下方「首次配置」逐项开启权限即可。后续新版本直接覆盖安装（同一签名），本机配置与兑换码会保留。
 
-> 本项目不分发到应用商店；APK 只通过本仓库的 **Releases** 发布，源码在 `main` 分支。
+> 本项目不分发到应用商店；APK 只通过本仓库的 **Releases** 发布，源码在 `main` 分支。本版本更换了新的应用包名与签名，与更名前的测试包不互通，需卸载旧测试包后全新安装。
 
 ---
 
@@ -34,7 +34,8 @@
 | 网络导入 | 点「⇩ 从网络导入」→ 填兑换码文件的网址（默认是本仓库的 [`codes.txt`](codes.txt)）→ 下载并解析（同样支持 `#` 注释）→ 选择「替换」或「追加」（自动去重）→ 点「保存设置」 |
 | 结果记录 | 提交后轮询是否出现**无障碍可读的「兑换成功」界面**：读到 → **✓ 兑换成功**，并记录成功页里的**券名**；5 秒内没读到 → **✗ 兑换失败**。列表右侧按行显示 `✓ 兑换成功 券名 12-26` / `✗ 兑换失败 12-26`（详见下文「结果记录与已知限制」） |
 | 误触保护 | 任务进行中前台切到桌面或其他 App → 约 1 秒内自动暂停、保留进度（悬浮球变橙）；点「继续」时先识别当前在哪个 App / 哪个页面，再自动回到「极赏星球」兑换码页接着跑 |
-| 右上角「⋮」菜单 | **运行日志**（弹窗显示上次结果 + 最近 80 行日志，底部提供「复制诊断」/「清空日志」）、**软件说明**（卡片式说明页：版本信息、关于本工具、数据与联网、支付环境提示、风险提示、版权声明、点击可复制的仓库地址） |
+| 右上角「⋮」菜单 | **运行日志**（弹窗显示上次结果 + 最近 80 行日志，底部提供「复制诊断」/「清空日志」）、**检测更新**（请求源仓库 GitHub Releases API 检查新版本）、**软件说明**（卡片式说明页：版本信息、关于本工具、数据与联网、支付环境提示、风险提示、版权声明、点击可复制的仓库地址） |
+| 检测更新 | 点「⋮」→「检测更新」，从源仓库 GitHub Releases 读取最新版本号与更新说明：有新版弹窗显示版本与说明，可点「前往下载」打开 APK 或「发布页」；已是最新则提示当前版本；网络失败弹窗可直达 Releases 页面手动下载。本功能只读公开版本信息，不上传本机数据 |
 | 页面诊断 | 悬浮球「🔍 抓页面」保存当前屏幕无障碍节点结构；任务失败时自动抓取当时的页面结构，配合「复制诊断」排查 |
 | 状态自检 | 无障碍服务、通知权限、精确闹钟、电池优化、悬浮按钮、支付宝安装，六项一键跳转设置 |
 | 通知 & 日志 | 结束后发系统通知；日志里兑换码做脱敏（前 2 后 2），结果详情记录券名（成功时）与兑换日期 |
@@ -178,6 +179,7 @@
 - **长时间显示「✗ 兑换失败」/ 成功界面没被识别到？** 先点右上角「⋮」→「运行日志」→「复制诊断」发到 Issues（见下方「反馈问题」）。可能是支付宝改版导致文字变化，需要更新 `SUCCESS_WORDS` 等选择器文案。
 - **更新安装后提示「无障碍服务尚未连接」/ 定时没执行？** 覆盖安装后系统可能断开无障碍服务（状态卡显示「已开启（服务未连接）」）。到 系统设置 → 无障碍 → 已下载的服务 里把「极赏助手」关闭再重新开启一次即可；定时触发时若服务未连接也会发通知提醒。
 - **「从网络导入」失败了？** 默认地址是 `https://raw.githubusercontent.com/iJeWang/jishang-helper/main/codes.txt`。如果仓库被设为 Private 或文件被删，匿名访问会失败；请保证仓库 Public 或换成任意可直接访问的纯文本网址（每行一个兑换码，可带 `#` 注释）。
+- **怎么检测更新？检查失败怎么办？** 点右上角「⋮」→「检测更新」，会访问源仓库的 GitHub Releases 接口比对版本；有新版会弹窗展示更新说明并可「前往下载 / 发布页」。如果提示检查失败（无网络、GitHub API 访问受限等），可点弹窗里的「打开 Releases」手动下载，或用浏览器打开本仓库 Releases 页面。
 - **可以后台执行吗（不把极赏助手留在屏幕上）？** 可以。自动化跑在无障碍服务的独立线程里，不依赖界面：点「开始」后可以回到桌面或让屏幕自动熄灭（任务期间持有亮屏锁不会灭屏）；执行时前台显示的是支付宝。但：① 不能切到别的 App（会被自动暂停）；② 不能是密码/图案/指纹锁屏；③ 建议把极赏助手加入电池优化白名单并保留悬浮球常驻通知，避免被 ColorOS 后台清理。
 - **任务运行途中误触/切到别的 App 会怎样？** 约 1 秒内自动暂停并保留进度（悬浮球变橙），不会在别的界面乱点；回到支付宝后点悬浮球「继续」会先识别页面再接着跑。
 - **兑换码怎么加注释说明？** 两种都支持：① 单独一行以 `#` 或 `＃` 开头（可写在某个兑换码的下一行）；② 写在兑换码后面，如 `steam666  # 666 专属码`。`#` 及之后的内容在解析时会被忽略，网络导入和批量编辑同样适用。
@@ -215,7 +217,7 @@
 jishang-helper/
 ├── app/src/main/
 │   ├── AndroidManifest.xml
-│   ├── java/com/xingquan/helper/
+│   ├── java/com/jishang/helper/
 │   │   ├── App.kt                              # 创建通知渠道
 │   │   ├── MainActivity.kt                     # 单页面板：状态自检 / 定时 / 进入方式 / 兑换码表格 / 更多菜单 / 说明与日志弹窗
 │   │   ├── auto/
@@ -234,7 +236,8 @@ jishang-helper/
 │   │       ├── AccessibilityUtil.kt            # 判断无障碍 / 支付宝状态
 │   │       ├── LinkResolver.kt                 # 短链解析（HTTP 跟随重定向 → scheme hex → appId）；拉取网络兑换码文本
 │   │       ├── Logs.kt                         # 带时间戳的日志
-│   │       └── Notifier.kt                     # 结果通知
+│   │       ├── Notifier.kt                     # 结果通知
+│   │       └── UpdateChecker.kt                # 检测更新：读取 GitHub 最新 Release，比较版本号
 │   └── res/                                    # 主题、字符串、矢量图标（蓝紫星球自适应图标）、无障碍配置
 ├── build.gradle.kts / settings.gradle.kts / gradle.properties
 ├── gradlew / gradlew.bat / gradle/wrapper/     # Gradle 7.6.4 Wrapper
@@ -242,7 +245,7 @@ jishang-helper/
 └── README.md
 ```
 
-> 签名文件（`keystore/xingquan.jks`）和 `gradle-wrapper.jar` 不入库：前者是本地个人签名，后者是二进制文件可在本地用 `gradle wrapper` 重新生成（见「构建」）。
+> 签名文件（`keystore/jishang.jks`）和 `gradle-wrapper.jar` 不入库：前者是本地个人签名，后者是二进制文件可在本地用 `gradle wrapper` 重新生成（见「构建」）。
 
 ---
 
@@ -256,7 +259,7 @@ jishang-helper/
 | `SCHEDULE_EXACT_ALARM` / `USE_EXACT_ALARM` | 每天精确到秒的定时 |
 | `WAKE_LOCK` / `RECEIVE_BOOT_COMPLETED` | 定时点亮屏幕；开机重排定时 |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | 引导加入电池优化白名单 |
-| `INTERNET` | **仅**用于粘贴分享短链时联网解析 AppID、以及「从网络导入兑换码」时下载兑换码文本，其余功能不联网 |
+| `INTERNET` | **仅**用于：粘贴分享短链时联网解析 AppID、「从网络导入兑换码」时下载兑换码文本、「检测更新」时读取 GitHub Releases 公开信息；其余功能不联网，不上传本机配置 |
 
 ---
 
@@ -276,7 +279,7 @@ export ANDROID_HOME=/path/to/android-sdk   # 或写 local.properties: sdk.dir=..
 # 产物：app/build/outputs/apk/release/app-release.apk
 ```
 
-**签名**：`app/build.gradle.kts` 里的 release 签名读取 `keystore/xingquan.jks`（口令也在该文件里）。这个 keystore 不在仓库中；没有它时 `assembleRelease` 会产出未签名包 `app-release-unsigned.apk`，自己用 Android Studio 生成一个 keystore 放进去即可。用同一个 keystore 签名才能覆盖安装升级。
+**签名**：`app/build.gradle.kts` 里的 release 签名读取 `keystore/jishang.jks`（口令也在该文件里）。这个 keystore 不在仓库中；没有它时 `assembleRelease` 会产出未签名包 `app-release-unsigned.apk`，自己用 Android Studio 生成一个 keystore 放进去即可。用同一个 keystore 签名才能覆盖安装升级。
 
 ---
 

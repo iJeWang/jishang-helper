@@ -1,13 +1,13 @@
-package com.xingquan.helper.schedule
+package com.jishang.helper.schedule
 
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.xingquan.helper.auto.RedeemAccessibilityService
-import com.xingquan.helper.data.Prefs
-import com.xingquan.helper.util.AccessibilityUtil
-import com.xingquan.helper.util.Logs
-import com.xingquan.helper.util.Notifier
+import com.jishang.helper.auto.RedeemAccessibilityService
+import com.jishang.helper.data.Prefs
+import com.jishang.helper.util.AccessibilityUtil
+import com.jishang.helper.util.Logs
+import com.jishang.helper.util.Notifier
 
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
