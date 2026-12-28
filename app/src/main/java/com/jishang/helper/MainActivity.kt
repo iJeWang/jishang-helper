@@ -98,6 +98,7 @@ class MainActivity : Activity() {
     private lateinit var tvBusyBadge: TextView
     private lateinit var tvNext: TextView
     private lateinit var swCodeSync: Switch
+    private lateinit var tvSyncLinks: TextView
     private lateinit var etSyncTime: EditText
     private lateinit var tvSyncNext: TextView
     private lateinit var tvSyncStatus: TextView
@@ -148,9 +149,6 @@ class MainActivity : Activity() {
     /** 正在手动检测兑换码更新 */
     @Volatile
     private var checkingCodeSync = false
-
-    @Volatile
-    private var importingCodes = false
 
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
@@ -456,6 +454,34 @@ class MainActivity : Activity() {
         syncSwRow.addView(swCodeSync)
         syncCard.addView(syncSwRow)
 
+        // 配置的兑换码链接 + 编辑链接 + 立即检测（从网络拉取兑换码统一在这里，不再单独有「从网络导入」）
+        val syncLinksRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tvSyncLinks = TextView(this).apply {
+            textSize = 13f
+            setTextColor(C_TEXT_2)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        syncLinksRow.addView(tvSyncLinks, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        syncLinksRow.addView(TextView(this).apply {
+            text = "编辑链接"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(dp(10), dp(6), dp(2), dp(6))
+            setOnClickListener { openCodeLinksDialog() }
+        })
+        syncLinksRow.addView(TextView(this).apply {
+            text = "立即检测"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(dp(12), dp(6), dp(2), dp(6))
+            setOnClickListener { manualCheckCodeSync() }
+        })
+        syncCard.addView(syncLinksRow, lp(top = 4))
+
         val syncTimeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -482,13 +508,6 @@ class MainActivity : Activity() {
             text = " 检测"
             textSize = 13f
             setTextColor(C_TEXT_2)
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        syncTimeRow.addView(TextView(this).apply {
-            text = "立即检测"
-            textSize = 13f
-            setTextColor(C_PRIMARY)
-            setPadding(dp(10), dp(6), dp(2), dp(6))
-            setOnClickListener { manualCheckCodeSync() }
         })
         syncCard.addView(syncTimeRow, lp(top = 8))
 
@@ -595,13 +614,6 @@ class MainActivity : Activity() {
                 codeRows.lastOrNull()?.et?.requestFocus()
             }
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        codeTools.addView(TextView(this).apply {
-            text = "⇩ 从网络导入"
-            textSize = 13f
-            setTextColor(C_PRIMARY)
-            setPadding(dp(12), dp(7), 0, dp(3))
-            setOnClickListener { openImportDialog() }
-        })
         codesCard.addView(codeTools)
         root.addView(codesCard)
 
@@ -641,7 +653,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("兑换码 · 说明")
             .setMessage(
-                "按从上到下的顺序依次尝试。每兑完一个，右侧立刻记下结果：检测到「兑换成功」界面即记为兑换成功（并显示券名），否则记为兑换失败；码多时点右上「批量编辑」一次粘贴多行，也可以「从网络导入」，开启「兑换码更新」后还会每天自动检测新增码。\n\n" +
+                "按从上到下的顺序依次尝试。每兑完一个，右侧立刻记下结果：检测到「兑换成功」界面即记为兑换成功（并显示券名），否则记为兑换失败；码多时点右上「批量编辑」一次粘贴多行；网络上的兑换码在「兑换码更新」卡片里点「编辑链接」配置网址后自动或手动拉取。\n\n" +
                     "同一天里已经兑换成功的码，再次运行（重启 App、定时补跑、手动「立即运行」）会自动跳过，不会重复提交；想在当天强制重兑，可先点「清空结果」再运行。\n\n" +
                     "粘贴 / 导入时支持 # 注释：整行以 # 开头或 # 后面的内容会被忽略（如 steam666  # 666 专属），保存后只保留兑换码本身。"
             )
@@ -649,14 +661,14 @@ class MainActivity : Activity() {
             .show()
     }
 
-    /** 「兑换码更新」标题后的说明图标：检测什么、怎么合并、定时/手动、网址来源 */
+    /** 「兑换码更新」标题后的说明图标：检测哪些链接、怎么合并、定时/手动 */
     private fun showCodeSyncInfoDialog() {
         AlertDialog.Builder(this)
             .setTitle("兑换码更新 · 说明")
             .setMessage(
-                "开启开关并「保存设置」后，每天到点会自动拉取一次兑换码文件（默认是本仓库的 codes.txt，和「从网络导入」用的是同一个网址），把远端「新增」的兑换码自动追加到下方列表末尾；本地已有、自己填的、远端已经删掉的码都保留不动，不会删除任何本地兑换码。\n\n" +
-                    "发现新码会发系统通知，并在卡片上记下「上次检测」结果和新增了哪些码；没有新码时就显示「已是最新」。定时检测默认 23:55:00，正好赶在次日 00:00:05 的定时领取之前把新码补进列表，时间可以自己改。\n\n" +
-                    "不开定时也可以随时点「立即检测」手动查一次。检测需要能访问兑换码文件网址（GitHub raw），失败不会改动本地列表，只在卡片上显示失败原因并写进运行日志。"
+                "兑换码从网络进入本地统一走这里：点「编辑链接」配置一个或多个兑换码文件网址（每行一个 http/https 网址），「立即检测」和定时检测都只拉取你配置的链接，没用内置默认地址。\n\n" +
+                    "检测流程：逐个链接拉取纯文本兑换码文件（每行一个码，支持 # 注释）→ 汇总远端所有兑换码 → 和本地列表比对 → 只把远端「新增」的码追加到下方列表末尾；本地已有、自己填的、远端已经删掉的码都保留不动，不会删除任何本地兑换码。某个链接失败不影响其它链接，全部失败时不改动本地列表，失败原因会显示在卡片上并写进运行日志。\n\n" +
+                    "开启开关并「保存设置」后每天到点自动检测（默认 23:55:00，正好赶在次日 00:00:05 的定时领取之前，时间可改）；不开定时也可以随时点「立即检测」。发现新码会发系统通知，并在卡片上记下「上次检测」结果。"
             )
             .setPositiveButton("知道了", null)
             .show()
@@ -884,9 +896,20 @@ class MainActivity : Activity() {
         tvNext.text = "下次执行：$dayText $time"
     }
 
-    /** 兑换码更新卡：下次检测时间（仅开启定时检测时显示）+ 上次检测时间与结果（结果来自 Prefs，定时检测也会更新它） */
+    /** 兑换码更新卡：配置的链接提示 + 下次检测时间（仅开启定时检测时显示）+ 上次检测时间与结果（结果来自 Prefs，定时检测也会更新它） */
     private fun refreshSyncInfo() {
         if (!::tvSyncStatus.isInitialized) return
+        if (::tvSyncLinks.isInitialized) {
+            val urls = Prefs.getCodeUrls(this)
+            val linksText = if (urls.isEmpty()) {
+                "链接：未配置"
+            } else {
+                val names = urls.map { linkLabel(it) }
+                val shown = names.take(3).joinToString("、") + if (urls.size > 3) " 等 ${urls.size} 个" else ""
+                "链接：$shown"
+            }
+            if (tvSyncLinks.text.toString() != linksText) tvSyncLinks.text = linksText
+        }
         if (Prefs.isCodeSyncEnabled(this)) {
             val trigger = Prefs.getCodeSyncNext(this)
             val text = if (trigger <= 0L) {
@@ -919,10 +942,20 @@ class MainActivity : Activity() {
         if (tvSyncStatus.text.toString() != statusText) tvSyncStatus.text = statusText
     }
 
-    /** 手动检测兑换码更新：拉取兑换码文件，把远端新增的码并入本地列表并刷新表格 */
+    /** 手动检测兑换码更新：按配置的链接逐个拉取兑换码文件，把远端新增的码并入本地列表并刷新表格 */
     private fun manualCheckCodeSync() {
         if (checkingCodeSync) {
             toast("正在检测兑换码更新，请稍候…")
+            return
+        }
+        val urls = Prefs.getCodeUrls(this)
+        if (urls.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("还没有配置兑换码链接")
+                .setMessage("兑换码更新检测只拉取你自己配置的链接（不内置默认地址）。先添加至少一个兑换码文件网址，再点「立即检测」或开启定时检测。")
+                .setPositiveButton("编辑链接") { _, _ -> openCodeLinksDialog() }
+                .setNegativeButton("取消", null)
+                .show()
             return
         }
         // 先把界面上刚改的兑换码写进本地，避免检测合并时把它们冲掉
@@ -930,10 +963,10 @@ class MainActivity : Activity() {
         if (uiCodesRaw != Prefs.getCodesRaw(this)) Prefs.setCodesRaw(this, uiCodesRaw)
         markCodesSynced()
         checkingCodeSync = true
-        toast("正在检测兑换码更新…")
+        toast(if (urls.size == 1) "正在检测兑换码更新…" else "正在检测 ${urls.size} 个链接的兑换码更新…")
         Thread({
             val r = try {
-                CodeSync.sync(this, Prefs.getImportUrl(this))
+                CodeSync.sync(this, urls)
             } catch (e: Throwable) {
                 val at = System.currentTimeMillis()
                 val status = "检测失败：${e.message ?: e.javaClass.simpleName}"
@@ -948,20 +981,22 @@ class MainActivity : Activity() {
                     val reason = r.status.removePrefix("检测失败：")
                     AlertDialog.Builder(this)
                         .setTitle("检测兑换码更新失败")
-                        .setMessage("$reason\n\n请检查网络后重试；也可以在「从网络导入」里换成任意可直接访问的兑换码文件网址。")
+                        .setMessage("$reason\n\n请检查网络后重试；也可以在「编辑链接」里确认或更换兑换码文件网址（需可直接访问的纯文本链接）。")
                         .setPositiveButton("知道了", null)
+                        .setNeutralButton("编辑链接") { _, _ -> openCodeLinksDialog() }
                         .show()
                     return@runOnUiThread
                 }
                 if (r.added.isNotEmpty()) {
                     rebuildCodeRows(Prefs.getCodes(this))
+                    val failNote = if (r.status.contains("个链接失败")) "\n\n注意：${r.status.substringAfter("；")}" else ""
                     AlertDialog.Builder(this)
                         .setTitle("发现 ${r.added.size} 个新兑换码")
-                        .setMessage("已自动加入下方兑换码列表：\n${r.added.joinToString("\n")}\n\n当前共 ${r.localCount} 个兑换码。")
+                        .setMessage("已自动加入下方兑换码列表：\n${r.added.joinToString("\n")}\n\n当前共 ${r.localCount} 个兑换码。$failNote")
                         .setPositiveButton("知道了", null)
                         .show()
                 } else {
-                    toast("兑换码已是最新（本地 ${r.localCount} 个）")
+                    toast(if (r.status.contains("个链接失败")) r.status else "兑换码已是最新（本地 ${r.localCount} 个）")
                 }
             }
         }, "js-code-sync").start()
@@ -1375,7 +1410,7 @@ class MainActivity : Activity() {
             C_OK,
             "数据与联网",
             "· 配置、日志与兑换结果只保存在本机，不会上传。\n" +
-                "· 仅以下操作会联网：粘贴分享链接解析 AppID、「从网络导入兑换码」、「兑换码更新检测」（定时或手动拉取兑换码文件）、「检测更新」。\n" +
+                "· 仅以下操作会联网：粘贴分享链接解析 AppID、「兑换码更新检测」（定时或手动拉取你配置的兑换码链接）、「检测更新」。\n" +
                 "· 请仅用于个人账号的日常领券，若触发安全验证请停止使用。"
         )
         addSection(
@@ -1696,20 +1731,32 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // ------------------------------------------------------------------ 从网络导入兑换码
+    // ------------------------------------------------------------------ 兑换码链接（配置要检测/拉取的网络链接）
 
-    /** 「从网络导入」：填兑换码文件的网址（纯文本，每行一个码，支持 # 注释），下载后选择替换或追加 */
-    private fun openImportDialog() {
+    /** 链接的简短名字（路径最后一段，如 codes.txt），卡片上用来提示配置了哪些链接 */
+    private fun linkLabel(url: String): String {
+        val name = url.substringBefore('?').substringBefore('#').trimEnd('/').substringAfterLast('/')
+        return name.ifBlank { url }
+    }
+
+    /**
+     * 「兑换码链接」编辑弹窗：每行一个网址，可配置一个或多个。
+     * 保存后「兑换码更新」的定时检测和「立即检测」只拉取这里配置的链接（不内置默认链接）。
+     * @param initialText 校验失败时重新弹出用：保留用户刚输入的文本
+     */
+    private fun openCodeLinksDialog(initialText: String? = null) {
         val box = EditText(this).apply {
             textSize = 13f
             setTextColor(C_TEXT)
             setHintTextColor(C_HINT)
-            hint = "兑换码文件的网址（http / https）"
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            hint = "每行一个兑换码文件网址（http / https）"
+            gravity = Gravity.TOP or Gravity.START
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_VARIATION_URI
             background = roundedRect(C_INPUT_BG, 10, C_BORDER, 1)
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            setText(Prefs.getImportUrl(this@MainActivity))
+            minLines = 4
+            maxLines = 8
+            setText(initialText ?: Prefs.getCodeUrls(this@MainActivity).joinToString("\n"))
             setSelection(text.length)
         }
         val container = LinearLayout(this).apply {
@@ -1717,67 +1764,52 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(8), dp(20), 0)
         }
         container.addView(TextView(this).apply {
-            text = "文件格式：纯文本，每行一个兑换码；# 开头的整行或 # 后面的内容会当作注释忽略。\n" +
-                "默认地址是本仓库里的 codes.txt；「兑换码更新」的定时 / 手动检测也用这个网址。如果仓库是私有的，请先把仓库设为公开，或换成任意可直接访问的网址。"
+            text = "每行一个网址，可以配置多个；「兑换码更新」的定时检测和「立即检测」只会拉取这里配置的链接。\n" +
+                "文件格式：纯文本，每行一个兑换码；# 开头的整行或 # 后面的内容会当作注释忽略。"
             textSize = 12f
             setTextColor(C_TEXT_2)
             setLineSpacing(dp(2).toFloat(), 1f)
         })
         container.addView(box, lp(top = 10))
+        container.addView(TextView(this).apply {
+            text = "＋ 填入仓库 codes.txt 地址"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(0, dp(8), 0, 0)
+            setOnClickListener {
+                val cur = box.text.toString().trim()
+                if (cur.contains(Prefs.REPO_CODES_URL)) {
+                    toast("列表里已经有仓库 codes.txt 地址了")
+                    return@setOnClickListener
+                }
+                box.setText(if (cur.isEmpty()) Prefs.REPO_CODES_URL else "$cur\n${Prefs.REPO_CODES_URL}")
+                box.setSelection(box.text.length)
+            }
+        })
         AlertDialog.Builder(this)
-            .setTitle("从网络导入兑换码")
+            .setTitle("兑换码链接")
             .setView(container)
-            .setPositiveButton("导入") { _, _ -> startImport(box.text.toString().trim()) }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun startImport(url: String) {
-        if (url.isEmpty()) {
-            toast("请填写兑换码文件的网址")
-            return
-        }
-        if (importingCodes) {
-            toast("正在下载兑换码，请稍候…")
-            return
-        }
-        // 记住这次的网址：之后的「兑换码更新」定时 / 手动检测都用它
-        Prefs.setImportUrl(this, url)
-        importingCodes = true
-        toast("正在下载兑换码…")
-        Thread({
-            val (text, msg) = LinkResolver.fetchText(url)
-            runOnUiThread {
-                importingCodes = false
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                if (text == null) {
-                    toast("导入失败：$msg")
-                    return@runOnUiThread
+            .setPositiveButton("保存") { _, _ ->
+                val text = box.text.toString()
+                val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                val bad = lines.firstOrNull { !Prefs.isHttpUrl(it) }
+                if (bad != null) {
+                    toast("不是有效的网址（需以 http:// 或 https:// 开头）：$bad")
+                    openCodeLinksDialog(text) // 标准 AlertDialog 点按钮必关，重新弹出保留刚才的输入
+                    return@setPositiveButton
                 }
-                val list = Prefs.parseCodes(text)
-                if (list.isEmpty()) {
-                    toast("下载成功，但内容里没有找到兑换码")
-                    return@runOnUiThread
+                val urls = lines.distinct()
+                Prefs.setCodeUrls(this, urls)
+                if (urls.isEmpty() && Prefs.isCodeSyncEnabled(this)) {
+                    // 链接全清空了，定时检测没有可拉取的地址：顺手关掉定时开关并取消闹钟
+                    Prefs.setCodeSyncEnabled(this, false)
+                    bindingUi = true
+                    swCodeSync.isChecked = false
+                    bindingUi = false
+                    CodeSyncScheduler.schedule(this)
                 }
-                confirmImport(list)
-            }
-        }, "js-import-codes").start()
-    }
-
-    /** 下载到兑换码后确认：替换当前列表，或追加到末尾 */
-    private fun confirmImport(codes: List<String>) {
-        val preview = codes.take(5).joinToString("、") + if (codes.size > 5) " 等" else ""
-        AlertDialog.Builder(this)
-            .setTitle("识别到 ${codes.size} 个兑换码")
-            .setMessage("$preview\n\n· 替换：用它们替换当前列表\n· 追加：保留当前兑换码，把新的加在后面（自动去重）")
-            .setPositiveButton("替换") { _, _ ->
-                rebuildCodeRows(codes)
-                toast("已替换为 ${codes.size} 个兑换码，别忘了点「保存设置」")
-            }
-            .setNeutralButton("追加") { _, _ ->
-                val merged = (Prefs.parseCodes(currentCodesRaw()) + codes).distinct()
-                rebuildCodeRows(merged)
-                toast("已追加，共 ${merged.size} 个兑换码，别忘了点「保存设置」")
+                refreshSyncInfo()
+                toast(if (urls.isEmpty()) "已清空兑换码链接" else "已保存 ${urls.size} 个兑换码链接")
             }
             .setNegativeButton("取消", null)
             .show()
@@ -1913,6 +1945,20 @@ class MainActivity : Activity() {
         }
         if (Prefs.parseTime(etSyncTime.text.toString().trim()) == null) {
             toast("兑换码更新检测时间格式应为「时:分:秒」，例如 23:55:00")
+            return false
+        }
+        // 不再内置默认链接：开着定时检测却一个链接都没配，不让保存（把开关退回已保存状态再提示去配置）
+        if (swCodeSync.isChecked && Prefs.getCodeUrls(this).isEmpty()) {
+            bindingUi = true
+            swCodeSync.isChecked = Prefs.isCodeSyncEnabled(this)
+            bindingUi = false
+            refreshSyncInfo()
+            AlertDialog.Builder(this)
+                .setTitle("还没有配置兑换码链接")
+                .setMessage("「兑换码更新」只检测你自己配置的网址，不再使用内置默认地址。先点「编辑链接」添加至少一个兑换码文件网址，再开启定时检测或点「立即检测」。")
+                .setPositiveButton("编辑链接") { _, _ -> openCodeLinksDialog() }
+                .setNegativeButton("取消", null)
+                .show()
             return false
         }
         val rawEntry = etAppId.text.toString().trim()

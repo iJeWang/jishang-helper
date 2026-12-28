@@ -23,15 +23,20 @@ class CodeSyncReceiver : BroadcastReceiver() {
         val pending = goAsync()
         Thread({
             try {
-                val r = CodeSync.sync(app, Prefs.getImportUrl(app))
-                if (r.ok && r.added.isNotEmpty()) {
-                    val shown = r.added.take(5).joinToString("、") + if (r.added.size > 5) " 等" else ""
-                    Notifier.notify(
-                        app,
-                        "极赏助手 · 发现新兑换码",
-                        "新增 ${r.added.size} 个兑换码：$shown。已自动加入兑换码列表，当前共 ${r.localCount} 个。",
-                        Notifier.NOTIFY_ID_CODE_SYNC
-                    )
+                val urls = Prefs.getCodeUrls(app)
+                if (urls.isEmpty()) {
+                    Logs.i(app, "定时检测跳过：还没有配置兑换码链接")
+                } else {
+                    val r = CodeSync.sync(app, urls)
+                    if (r.ok && r.added.isNotEmpty()) {
+                        val shown = r.added.take(5).joinToString("、") + if (r.added.size > 5) " 等" else ""
+                        Notifier.notify(
+                            app,
+                            "极赏助手 · 发现新兑换码",
+                            "新增 ${r.added.size} 个兑换码：$shown。已自动加入兑换码列表，当前共 ${r.localCount} 个。",
+                            Notifier.NOTIFY_ID_CODE_SYNC
+                        )
+                    }
                 }
             } catch (_: Throwable) {
                 // 定时检测失败不影响主流程；具体原因已写日志与上次检测状态

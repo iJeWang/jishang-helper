@@ -8,7 +8,9 @@ import java.net.URLDecoder
 object Prefs {
     private const val NAME = "jishang_prefs"
     private const val K_CODES = "codes_raw"
-    private const val K_IMPORT_URL = "import_url"
+    private const val K_CODE_URLS = "code_urls"
+    /** 旧版本（v1.0.3）「从网络导入」记过的单个网址，仅用于迁移到 K_CODE_URLS */
+    private const val K_LEGACY_IMPORT_URL = "import_url"
     private const val K_CODE_SYNC_ENABLED = "code_sync_enabled"
     private const val K_CODE_SYNC_TIME = "code_sync_time"
     private const val K_CODE_SYNC_NEXT = "code_sync_next"
@@ -64,16 +66,33 @@ object Prefs {
 
     fun getCodes(ctx: Context): List<String> = parseCodes(getCodesRaw(ctx))
 
-    // ---------- 网络兑换码文件 / 兑换码更新检测（定时 + 手动） ----------
-    /** 「从网络导入」与「兑换码更新检测」共用的默认地址：仓库根目录的 codes.txt（每行一个兑换码，可带 # 注释） */
-    const val DEFAULT_IMPORT_URL = "https://raw.githubusercontent.com/iJeWang/jishang-helper/main/codes.txt"
+    // ---------- 兑换码链接 / 兑换码更新检测（定时 + 手动） ----------
+    /** 源仓库里 codes.txt 的地址：只在「兑换码链接」编辑器里作为「填入仓库 codes.txt 地址」的快捷项，不内置为默认链接 */
+    const val REPO_CODES_URL = "https://raw.githubusercontent.com/iJeWang/jishang-helper/main/codes.txt"
 
-    /** 兑换码文件网址：在「从网络导入」里填过就以那次为准，否则用默认地址 */
-    fun getImportUrl(ctx: Context): String =
-        sp(ctx).getString(K_IMPORT_URL, "")?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_IMPORT_URL
+    fun isHttpUrl(s: String): Boolean =
+        s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true)
 
-    fun setImportUrl(ctx: Context, url: String) =
-        sp(ctx).edit().putString(K_IMPORT_URL, url.trim()).apply()
+    /**
+     * 用户在「兑换码链接」里配置的兑换码文件网址列表（可多个，按配置顺序，已去重）。
+     * 检测只拉取这里配置的链接，不再内置任何默认链接；全新安装时为空。
+     */
+    fun getCodeUrls(ctx: Context): List<String> {
+        val sp = sp(ctx)
+        val raw = sp.getString(K_CODE_URLS, null)
+        if (raw != null) return parseUrlLines(raw)
+        // 没有配置过：兼容把旧版「从网络导入」记下的单个网址迁移过来
+        val legacy = sp.getString(K_LEGACY_IMPORT_URL, "")?.trim().orEmpty()
+        return if (isHttpUrl(legacy)) listOf(legacy) else emptyList()
+    }
+
+    fun setCodeUrls(ctx: Context, urls: List<String>) {
+        val text = urls.map { it.trim() }.filter { isHttpUrl(it) }.distinct().joinToString("\n")
+        sp(ctx).edit().putString(K_CODE_URLS, text).remove(K_LEGACY_IMPORT_URL).apply()
+    }
+
+    private fun parseUrlLines(raw: String): List<String> =
+        raw.lineSequence().map { it.trim() }.filter { isHttpUrl(it) }.distinct().toList()
 
     fun isCodeSyncEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(K_CODE_SYNC_ENABLED, false)
 
