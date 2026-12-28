@@ -1,8 +1,8 @@
-# 极赏助手（JiShang Helper）v1.0.0
+# 极赏助手（JiShang Helper）v1.0.1
 
 纯 Kotlin 原生实现的 Android 个人自用小工具：**每天定时打开支付宝「极赏星球」小程序 → 点「兑换码」→ 填入兑换码 → 领取优惠券**，完成后发系统通知。
 
-- 当前版本：**v1.0.0**（`versionCode 1`）　应用包名：`com.jishang.helper`
+- 当前版本：**v1.0.1**（`versionCode 2`）　应用包名：`com.jishang.helper`
 - 最低系统：Android 8.0（API 26）　targetSdk 33
 - 仓库地址：<https://github.com/iJeWang/jishang-helper>　下载：[Releases 最新版](https://github.com/iJeWang/jishang-helper/releases/latest)
 - 技术栈：Kotlin + Android Framework（无障碍服务 / AlarmManager / WindowManager / Notification），**零第三方依赖，无 AndroidX、无 Compose、无 OCR**
@@ -12,7 +12,7 @@
 
 ## 下载与安装
 
-1. 在 [Releases](https://github.com/iJeWang/jishang-helper/releases/latest) 下载最新 APK（如 `jishang-helper-v1.0.0.apk`）。
+1. 在 [Releases](https://github.com/iJeWang/jishang-helper/releases/latest) 下载最新 APK（如 `jishang-helper-v1.0.1.apk`）。
 2. 允许「安装未知来源应用」后安装，桌面显示**极赏助手**（蓝紫色星球图标）。
 3. 首次打开按下方「使用配置」开启权限即可；后续版本直接覆盖安装（同一签名），本机配置会保留。
 
