@@ -26,6 +26,8 @@ import com.jishang.helper.floating.FloatingBallService
 import com.jishang.helper.util.Logs
 import com.jishang.helper.util.Notifier
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
@@ -502,11 +504,24 @@ class RedeemAccessibilityService : AccessibilityService() {
     private fun runSession(trigger: String) {
         val results = ArrayList<RedeemResult>()
         var fatal: String? = null
+        var skipped = 0
         try {
             Logs.i(this, "===== 开始自动领取（$trigger）=====")
-            val codes = Prefs.getCodes(this)
-            if (codes.isEmpty()) {
+            val allCodes = Prefs.getCodes(this)
+            if (allCodes.isEmpty()) {
                 fatal = "还没有配置兑换码"
+                return
+            }
+            // 同一天已经兑换成功过的兑换码不再重复提交：重启 App、再次点运行、中断后补跑都只跑今天还没成功的码
+            val doneToday = todaySuccessCodes(System.currentTimeMillis())
+            val skippedCodes = allCodes.filter { it in doneToday }
+            val codes = allCodes.filter { it !in doneToday }
+            skipped = skippedCodes.size
+            if (skipped > 0) {
+                Logs.i(this, "今日已兑换成功 $skipped 个，自动跳过：${skippedCodes.joinToString("、") { Prefs.maskCode(it) }}")
+            }
+            if (codes.isEmpty()) {
+                Logs.i(this, "今日 ${allCodes.size} 个兑换码均已兑换成功，不再重复兑换")
                 return
             }
             var awake = false
@@ -624,7 +639,7 @@ class RedeemAccessibilityService : AccessibilityService() {
             timeoutTask?.let { mainHandler.removeCallbacks(it) }
             timeoutTask = null
             try {
-                val summary = buildSummary(results, fatal)
+                val summary = buildSummary(results, fatal, skipped)
                 Prefs.setLastResult(this, summary)
                 Logs.i(this, "===== 结束：$summary =====")
                 Notifier.notify(this, "极赏助手 · 领取结果", summary)
@@ -634,6 +649,25 @@ class RedeemAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * 今天（本地日期）已经「兑换成功」过的兑换码集合。
+     * 每次会话开始前查一次：同一天里已经成功的码直接跳过，不再进入极赏星球重复提交；
+     * 想当天强制重兑，可在主界面「兑换码」区点「清空结果」清掉记录后再运行。
+     */
+    private fun todaySuccessCodes(nowMs: Long): Set<String> {
+        val out = HashSet<String>()
+        try {
+            val zone = ZoneId.systemDefault()
+            val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+            for ((code, r) in Prefs.getCodeResults(this)) {
+                if (r.status != Status.SUCCESS || r.time <= 0L) continue
+                if (Instant.ofEpochMilli(r.time).atZone(zone).toLocalDate() == today) out.add(code)
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
     /** “今日兑换次数已达上限 / 达到上限 / 次数已用完”这类硬上限提示：再试后面的码也没用 */
     private fun isHardLimit(detail: String): Boolean {
         if (detail.isEmpty()) return false
@@ -641,10 +675,15 @@ class RedeemAccessibilityService : AccessibilityService() {
             detail.contains("次数用完") || detail.contains("次数上限")
     }
 
-    private fun buildSummary(results: List<RedeemResult>, fatal: String?): String {
-        if (results.isEmpty()) return "未完成：${fatal ?: "没有执行任何兑换"}"
+    private fun buildSummary(results: List<RedeemResult>, fatal: String?, skipped: Int = 0): String {
+        if (results.isEmpty()) {
+            if (fatal != null) return "未完成：$fatal"
+            if (skipped > 0) return "今日 $skipped 个兑换码均已兑换成功，无需重复运行"
+            return "未完成：没有执行任何兑换"
+        }
         val ok = results.count { it.status == Status.SUCCESS }
         val parts = ArrayList<String>()
+        if (skipped > 0) parts.add("跳过今日已兑换 $skipped 个")
         parts.add("成功 $ok/${results.size}")
         results.groupBy { it.status }.forEach { (st, list) ->
             if (st != Status.SUCCESS) parts.add("${st.label} ${list.size}")
@@ -2294,6 +2333,9 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     private fun waitForAlipay(timeoutMs: Long): Boolean {
         val deadline = tNow() + timeoutMs
+        // 刚主动拉起支付宝的这段时间里，前台还是桌面 / 过渡页都属正常；
+        // 把误触保护的忽略窗口覆盖到这次等待结束（原来的 12 秒比「回桌面 0.65 秒 + 等 12 秒」略短，冷启动慢时会被当成切到别的应用而自动暂停）
+        ignoreForeignUntil = maxOf(ignoreForeignUntil, SystemClock.uptimeMillis() + timeoutMs + 2000)
         while (tNow() < deadline) {
             checkActive()
             val pkg = safeRoot()?.packageName?.toString() ?: ""

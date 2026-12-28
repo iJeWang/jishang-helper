@@ -529,6 +529,7 @@ class MainActivity : Activity() {
             .setTitle("兑换码 · 说明")
             .setMessage(
                 "按从上到下的顺序依次尝试。每兑完一个，右侧立刻记下结果：检测到「兑换成功」界面即记为兑换成功（并显示券名），否则记为兑换失败；码多时点右上「批量编辑」一次粘贴多行，也可以「从网络导入」。\n\n" +
+                    "同一天里已经兑换成功的码，再次运行（重启 App、定时补跑、手动「立即运行」）会自动跳过，不会重复提交；想在当天强制重兑，可先点「清空结果」再运行。\n\n" +
                     "粘贴 / 导入时支持 # 注释：整行以 # 开头或 # 后面的内容会被忽略（如 steam666  # 666 专属），保存后只保留兑换码本身。"
             )
             .setPositiveButton("知道了", null)
@@ -767,7 +768,7 @@ class MainActivity : Activity() {
             val log = Prefs.getLogs(this)
             if (log != lastLogRaw) {
                 lastLogRaw = log
-                dlgTv.text = if (log.isBlank()) "暂无日志" else log.lines().takeLast(80).joinToString("\n")
+                dlgTv.text = if (log.isBlank()) "暂无日志" else log.lines().takeLast(300).joinToString("\n")
             }
 
             val last = Prefs.getLastResult(this)
@@ -1507,7 +1508,7 @@ class MainActivity : Activity() {
 
     // ------------------------------------------------------------------ 保存 / 运行
 
-    /** 复制“版本信息 + 运行日志 + 最近一次页面结构”到剪贴板，方便粘贴反馈 */
+    /** 复制“版本信息 + 上次结果 + 完整运行日志 + 最近一次页面结构”到剪贴板，方便粘贴反馈 */
     private fun copyDiagnostics() {
         val ver = try {
             packageManager.getPackageInfo(packageName, 0).versionName ?: ""
@@ -1517,9 +1518,13 @@ class MainActivity : Activity() {
         val sb = StringBuilder()
         sb.append("极赏助手 v").append(ver).append(" / Android ").append(Build.VERSION.RELEASE)
             .append(" / ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n')
+        val lastResult = Prefs.getLastResult(this)
+        if (lastResult.isNotBlank()) {
+            sb.append("===== 上次结果 =====\n").append(lastResult).append('\n')
+        }
         sb.append("===== 运行日志 =====\n")
         val logs = Prefs.getLogs(this)
-        sb.append(logs.takeLast(5000).ifBlank { "（暂无日志）" }).append('\n')
+        sb.append(logs.ifBlank { "（暂无日志）" }).append('\n')
         val dump = Prefs.getUiDump(this)
         if (dump.isNotBlank()) {
             sb.append("===== 页面结构（最近一次抓取）=====\n").append(dump)
