@@ -1,18 +1,18 @@
-# 极赏助手（JiShang Helper）v1.0.2
+# 极赏助手（JiShang Helper）v1.0.3
 
 纯 Kotlin 原生实现的 Android 个人自用小工具：**每天定时打开支付宝「极赏星球」小程序 → 点「兑换码」→ 填入兑换码 → 领取优惠券**，完成后发系统通知。
 
-- 当前版本：**v1.0.2**（`versionCode 3`）　应用包名：`com.jishang.helper`
+- 当前版本：**v1.0.3**（`versionCode 4`）　应用包名：`com.jishang.helper`
 - 最低系统：Android 8.0（API 26）　targetSdk 33
 - 仓库地址：<https://github.com/iJeWang/jishang-helper>　下载：[Releases 最新版](https://github.com/iJeWang/jishang-helper/releases/latest)
 - 技术栈：Kotlin + Android Framework（无障碍服务 / AlarmManager / WindowManager / Notification），**零第三方依赖，无 AndroidX、无 Compose、无 OCR**
-- 配置与结果只存本机（`allowBackup=false`）；仅解析分享链接 AppID、从网络导入兑换码、检测更新时联网
+- 配置与结果只存本机（`allowBackup=false`）；仅解析分享链接 AppID、导入/检测兑换码更新、检测 App 更新时联网
 
 ---
 
 ## 下载与安装
 
-1. 在 [Releases](https://github.com/iJeWang/jishang-helper/releases/latest) 下载最新 APK（如 `jishang-helper-v1.0.2.apk`）。
+1. 在 [Releases](https://github.com/iJeWang/jishang-helper/releases/latest) 下载最新 APK（如 `jishang-helper-v1.0.3.apk`）。
 2. 允许「安装未知来源应用」后安装，桌面显示**极赏助手**（蓝紫色星球图标）。
 3. 首次打开按下方「使用配置」开启权限即可；后续版本直接覆盖安装（同一签名），本机配置会保留。
 4. 已安装 v1.0.2 及以后版本：在应用内「⋮ → 检测更新」里点「立即更新」即可直接下载新包（显示进度与 MB 数），下载完成自动调起系统安装界面，确认安装即可升级。
@@ -26,6 +26,7 @@
 | 模块 | 说明 |
 |---|---|
 | 定时领取 | 默认每天 `00:00:05` 精确触发；开机、更新、改时间/时区、精确闹钟权限变化后自动重排 |
+| 兑换码更新 | **定时 + 手动**检测网络兑换码更新：开启开关后每天到点（默认 `23:55:00`，正好赶在次日 00:00:05 定时领取之前，可改时间）自动拉取兑换码文件，随时也可以点「立即检测」；只把远端**新增**的兑换码追加到本地列表末尾，本地已有 / 自己填的 / 远端已删的码都保留（只加不删）；发现新码发系统通知，卡片显示「上次检测」时间与结果（新增了哪些码 / 已是最新 / 失败原因）；检测网址与「从网络导入」共用（默认仓库 `codes.txt`，在「从网络导入」里改过就以那次为准） |
 | 无障碍自动化 | 亮屏解锁 → 用 AppID 的 Scheme 拉起小程序（失败退回支付宝搜索）→ 点「兑换码」→ 填码 → 兑换 → 检测成功界面 |
 | 悬浮控制球 | 开始 / 暂停 / 继续 / 停止 / 抓页面 / 隐藏；颜色区分状态（靛蓝空闲、绿运行中、橙已暂停） |
 | 兑换码表格 | 左列输入框，右列单行显示 **状态 + 券名 + 日期**：`✓ 兑换成功 风灵月影支付优惠券 12-26` / `✗ 兑换失败 12-26`；异常原因在下方补一行小字；标题后 **ⓘ** 查看说明；支持批量编辑、从网络导入、`#` 注释 |
@@ -109,6 +110,7 @@
 - **悬浮球不见了？** 打开 App 会自动拉起，或在「悬浮按钮」一行点「开启」。
 - **覆盖安装后提示「无障碍服务尚未连接」？** 到 系统设置 → 无障碍 → 已下载的服务 把「极赏助手」关闭再开启即可。
 - **「从网络导入」失败？** 确认默认 raw 链接可访问（仓库须为 Public），或换任意可直接访问的纯文本网址。
+- **「兑换码更新」是怎么工作的？** 定时检测（开关 + 每天时间，默认 `23:55:00`）和「立即检测」用的是同一个流程：拉取兑换码文件 → 和本地列表比对 → 远端新增的码追加到列表末尾并保存在本机，其余一律不动；有新码时发系统通知，定时检测在后台改完列表后，若 App 正开着且没有未保存的编辑，表格会自动刷新。检测失败只在卡片上显示原因并写进运行日志，不会改动本地列表。
 - **检测更新失败？** 需能访问 GitHub API；失败弹窗可点「打开 Releases」手动下载。
 - **Meizu 等机型把支付宝打开成小窗/浮窗？** 任务在打开支付宝前会先回到桌面，避免系统的小窗模式把窗口缩小/移位；若日志提示支付宝仍以小窗/浮窗显示，请关闭系统的「小窗打开应用」设置后重试。
 - **可以后台执行吗？** 可以，自动化运行在无障碍服务线程，不依赖界面；执行时不要切到其它 App（会自动暂停），并建议保留电池优化白名单与悬浮球常驻通知。
@@ -128,8 +130,8 @@ jishang-helper/
 │   │   ├── auto/                               # 无障碍自动化核心 RedeemAccessibilityService、UnlockActivity
 │   │   ├── floating/FloatingBallService.kt     # 悬浮控制球
 │   │   ├── data/                               # Models（状态与结果）、Prefs（本机存储）
-│   │   ├── schedule/                           # 每日精确闹钟与接收器
-│   │   └── util/                               # 无障碍/短链解析/日志/通知/检测更新（UpdateChecker、AppUpdater 应用内下载、ApkProvider、MarkdownLite 说明排版）
+│   │   ├── schedule/                           # 每日精确闹钟与接收器（领取 DailyScheduler / 兑换码更新 CodeSyncScheduler）
+│   │   └── util/                               # 无障碍/短链解析/日志/通知/检测更新（UpdateChecker、AppUpdater 应用内下载、ApkProvider、MarkdownLite 说明排版）、兑换码更新检测（CodeSync）
 │   └── res/                                    # 主题、字符串、矢量图标、无障碍配置
 ├── build.gradle.kts / settings.gradle.kts / gradle.properties
 ├── gradlew / gradlew.bat / gradle/wrapper/     # Gradle 7.6.4 Wrapper
@@ -151,7 +153,7 @@ jishang-helper/
 | `SCHEDULE_EXACT_ALARM` / `USE_EXACT_ALARM` | 每天精确到秒的定时 |
 | `WAKE_LOCK` / `RECEIVE_BOOT_COMPLETED` | 定时点亮屏幕；开机重排定时 |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | 引导加入电池优化白名单 |
-| `INTERNET` | 仅用于解析分享短链 AppID、网络导入兑换码、检测更新；不上传本机配置 |
+| `INTERNET` | 仅用于解析分享短链 AppID、导入/检测兑换码更新（定时或手动拉取兑换码文件）、检测 App 更新；不上传本机配置 |
 | `REQUEST_INSTALL_PACKAGES` | 应用内下载更新后调起系统安装器（安装前系统仍会弹确认框，需用户允许「安装未知应用」） |
 
 ---

@@ -14,8 +14,8 @@ android {
         applicationId = "com.jishang.helper"
         minSdk = 26
         targetSdk = 33
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
     }
 
     signingConfigs {

@@ -46,9 +46,11 @@ import com.jishang.helper.data.CodeResult
 import com.jishang.helper.data.Prefs
 import com.jishang.helper.data.Status
 import com.jishang.helper.floating.FloatingBallService
+import com.jishang.helper.schedule.CodeSyncScheduler
 import com.jishang.helper.schedule.DailyScheduler
 import com.jishang.helper.util.AccessibilityUtil
 import com.jishang.helper.util.AppUpdater
+import com.jishang.helper.util.CodeSync
 import com.jishang.helper.util.LinkResolver
 import com.jishang.helper.util.MarkdownLite
 import com.jishang.helper.util.Notifier
@@ -88,9 +90,6 @@ class MainActivity : Activity() {
 
         /** 「软件说明」里展示的仓库地址 */
         private const val REPO_URL = "https://github.com/iJeWang/jishang-helper"
-
-        /** 「从网络导入」的默认地址：仓库根目录的 codes.txt（每行一个兑换码，可带 # 注释） */
-        private const val DEFAULT_IMPORT_URL = "https://raw.githubusercontent.com/iJeWang/jishang-helper/main/codes.txt"
     }
 
     private lateinit var etTime: EditText
@@ -98,11 +97,19 @@ class MainActivity : Activity() {
     private lateinit var etAppId: EditText
     private lateinit var tvBusyBadge: TextView
     private lateinit var tvNext: TextView
+    private lateinit var swCodeSync: Switch
+    private lateinit var etSyncTime: EditText
+    private lateinit var tvSyncNext: TextView
+    private lateinit var tvSyncStatus: TextView
     private var logDialogTv: TextView? = null
     private var logDialogLast: TextView? = null
     private lateinit var codeRowsBox: LinearLayout
     private val codeRows = ArrayList<CodeRow>()
     private var lastCodeResultSig = ""
+    /** 最近一次按 Prefs 渲染进兑换码表格的内容（用于发现定时检测等外部改动了兑换码） */
+    private var lastRenderedCodesRaw = ""
+    /** 最近一次看到的 Prefs 里保存的兑换码原文（用来判断存储是否被外部改动） */
+    private var lastSeenPrefsCodesRaw = ""
     private var lastLogRaw: String? = null
     /** 程序内改控件状态（初始化 / 校验失败回退开关）时屏蔽监听，避免误触发保存 */
     private var bindingUi = false
@@ -138,6 +145,10 @@ class MainActivity : Activity() {
     /** 已下载完、等用户允许「安装未知应用」后要接着安装的更新包 */
     private var pendingInstallApk: File? = null
 
+    /** 正在手动检测兑换码更新 */
+    @Volatile
+    private var checkingCodeSync = false
+
     @Volatile
     private var importingCodes = false
 
@@ -146,6 +157,8 @@ class MainActivity : Activity() {
         override fun run() {
             refreshLog()
             if (::rowFloating.isInitialized) refreshFloatingRow()
+            refreshSyncInfo()
+            reloadCodeRowsIfPrefsChanged()
             handler.postDelayed(this, 800)
         }
     }
@@ -169,6 +182,18 @@ class MainActivity : Activity() {
             }
             saveFromUi()
         }
+        swCodeSync.setOnCheckedChangeListener { _, _ ->
+            if (bindingUi) return@setOnCheckedChangeListener
+            // 与「定时领取」一致：开关变化＝立即保存；时间格式不合法时把开关回退到已保存的状态
+            if (Prefs.parseTime(etSyncTime.text.toString().trim()) == null) {
+                toast("检测时间格式应为「时:分:秒」，例如 23:55:00")
+                bindingUi = true
+                swCodeSync.isChecked = Prefs.isCodeSyncEnabled(this)
+                bindingUi = false
+                return@setOnCheckedChangeListener
+            }
+            saveFromUi()
+        }
     }
 
     override fun onResume() {
@@ -181,9 +206,12 @@ class MainActivity : Activity() {
             }
         }
         if (Prefs.isEnabled(this)) DailyScheduler.schedule(this)
+        if (Prefs.isCodeSyncEnabled(this)) CodeSyncScheduler.schedule(this)
         syncFloatingBall()
         refreshStatuses()
         refreshNext()
+        refreshSyncInfo()
+        reloadCodeRowsIfPrefsChanged()
         refreshLog()
         handler.postDelayed(ticker, 800)
         // 悬浮服务是异步启动的，稍后再刷新一次状态
@@ -414,6 +442,70 @@ class MainActivity : Activity() {
         timeCard.addView(tvNext, lp(top = 6))
         root.addView(timeCard)
 
+        // ---- 兑换码更新卡（每天定时 / 手动检测网络兑换码文件的新增码） ----
+        val syncCard = card()
+        val syncSwRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        syncSwRow.addView(
+            sectionTitleWithInfo("兑换码更新") { showCodeSyncInfoDialog() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        swCodeSync = Switch(this)
+        syncSwRow.addView(swCodeSync)
+        syncCard.addView(syncSwRow)
+
+        val syncTimeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        syncTimeRow.addView(TextView(this).apply {
+            text = "每天"
+            textSize = 14f
+            setTextColor(C_TEXT_2)
+        })
+        etSyncTime = EditText(this).apply {
+            setText("23:55:00")
+            textSize = 16f
+            setTextColor(C_TEXT)
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_TIME
+            background = roundedRect(C_INPUT_BG, 10, C_BORDER, 1)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(112), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+        }
+        syncTimeRow.addView(etSyncTime)
+        syncTimeRow.addView(TextView(this).apply {
+            text = " 检测"
+            textSize = 13f
+            setTextColor(C_TEXT_2)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        syncTimeRow.addView(TextView(this).apply {
+            text = "立即检测"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(dp(10), dp(6), dp(2), dp(6))
+            setOnClickListener { manualCheckCodeSync() }
+        })
+        syncCard.addView(syncTimeRow, lp(top = 8))
+
+        tvSyncNext = TextView(this).apply {
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+        }
+        syncCard.addView(tvSyncNext, lp(top = 6))
+
+        tvSyncStatus = TextView(this).apply {
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+            setLineSpacing(dp(1).toFloat(), 1f)
+        }
+        syncCard.addView(tvSyncStatus, lp(top = 4))
+        root.addView(syncCard)
+
         // ---- 进入方式卡 ----
         val entryCard = card()
         entryCard.addView(sectionTitleWithInfo("进入方式") { showEntryInfoDialog() })
@@ -549,9 +641,22 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("兑换码 · 说明")
             .setMessage(
-                "按从上到下的顺序依次尝试。每兑完一个，右侧立刻记下结果：检测到「兑换成功」界面即记为兑换成功（并显示券名），否则记为兑换失败；码多时点右上「批量编辑」一次粘贴多行，也可以「从网络导入」。\n\n" +
+                "按从上到下的顺序依次尝试。每兑完一个，右侧立刻记下结果：检测到「兑换成功」界面即记为兑换成功（并显示券名），否则记为兑换失败；码多时点右上「批量编辑」一次粘贴多行，也可以「从网络导入」，开启「兑换码更新」后还会每天自动检测新增码。\n\n" +
                     "同一天里已经兑换成功的码，再次运行（重启 App、定时补跑、手动「立即运行」）会自动跳过，不会重复提交；想在当天强制重兑，可先点「清空结果」再运行。\n\n" +
                     "粘贴 / 导入时支持 # 注释：整行以 # 开头或 # 后面的内容会被忽略（如 steam666  # 666 专属），保存后只保留兑换码本身。"
+            )
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
+    /** 「兑换码更新」标题后的说明图标：检测什么、怎么合并、定时/手动、网址来源 */
+    private fun showCodeSyncInfoDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("兑换码更新 · 说明")
+            .setMessage(
+                "开启开关并「保存设置」后，每天到点会自动拉取一次兑换码文件（默认是本仓库的 codes.txt，和「从网络导入」用的是同一个网址），把远端「新增」的兑换码自动追加到下方列表末尾；本地已有、自己填的、远端已经删掉的码都保留不动，不会删除任何本地兑换码。\n\n" +
+                    "发现新码会发系统通知，并在卡片上记下「上次检测」结果和新增了哪些码；没有新码时就显示「已是最新」。定时检测默认 23:55:00，正好赶在次日 00:00:05 的定时领取之前把新码补进列表，时间可以自己改。\n\n" +
+                    "不开定时也可以随时点「立即检测」手动查一次。检测需要能访问兑换码文件网址（GitHub raw），失败不会改动本地列表，只在卡片上显示失败原因并写进运行日志。"
             )
             .setPositiveButton("知道了", null)
             .show()
@@ -612,8 +717,11 @@ class MainActivity : Activity() {
         swEnabled.isChecked = Prefs.isEnabled(this)
         etTime.setText(Prefs.getTimeText(this))
         etAppId.setText(Prefs.getAppId(this))
+        swCodeSync.isChecked = Prefs.isCodeSyncEnabled(this)
+        etSyncTime.setText(Prefs.getCodeSyncTimeText(this))
         val codes = Prefs.parseCodes(Prefs.getCodesRaw(this))
         rebuildCodeRows(codes)
+        refreshSyncInfo()
     }
 
     private fun refreshStatuses() {
@@ -774,6 +882,106 @@ class MainActivity : Activity() {
         }
         val time = zdt.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm:ss"))
         tvNext.text = "下次执行：$dayText $time"
+    }
+
+    /** 兑换码更新卡：下次检测时间（仅开启定时检测时显示）+ 上次检测时间与结果（结果来自 Prefs，定时检测也会更新它） */
+    private fun refreshSyncInfo() {
+        if (!::tvSyncStatus.isInitialized) return
+        if (Prefs.isCodeSyncEnabled(this)) {
+            val trigger = Prefs.getCodeSyncNext(this)
+            val text = if (trigger <= 0L) {
+                "尚未排程，请点「保存设置」"
+            } else {
+                val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
+                val today = ZonedDateTime.now().toLocalDate()
+                val dayText = when (zdt.toLocalDate()) {
+                    today -> "今天"
+                    today.plusDays(1) -> "明天"
+                    else -> zdt.toLocalDate().toString()
+                }
+                "下次检测：$dayText ${zdt.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm:ss"))}"
+            }
+            if (tvSyncNext.visibility != View.VISIBLE) tvSyncNext.visibility = View.VISIBLE
+            if (tvSyncNext.text.toString() != text) tvSyncNext.text = text
+        } else if (tvSyncNext.visibility != View.GONE) {
+            tvSyncNext.visibility = View.GONE
+        }
+
+        val lastAt = Prefs.getCodeSyncLastAt(this)
+        val lastStatus = Prefs.getCodeSyncLastStatus(this)
+        val statusText = if (lastAt <= 0L || lastStatus.isBlank()) {
+            "尚未检测过"
+        } else {
+            val ts = ZonedDateTime.ofInstant(Instant.ofEpochMilli(lastAt), ZoneId.systemDefault())
+                .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+            "上次检测：$ts · $lastStatus"
+        }
+        if (tvSyncStatus.text.toString() != statusText) tvSyncStatus.text = statusText
+    }
+
+    /** 手动检测兑换码更新：拉取兑换码文件，把远端新增的码并入本地列表并刷新表格 */
+    private fun manualCheckCodeSync() {
+        if (checkingCodeSync) {
+            toast("正在检测兑换码更新，请稍候…")
+            return
+        }
+        // 先把界面上刚改的兑换码写进本地，避免检测合并时把它们冲掉
+        val uiCodesRaw = currentCodesRaw()
+        if (uiCodesRaw != Prefs.getCodesRaw(this)) Prefs.setCodesRaw(this, uiCodesRaw)
+        markCodesSynced()
+        checkingCodeSync = true
+        toast("正在检测兑换码更新…")
+        Thread({
+            val r = try {
+                CodeSync.sync(this, Prefs.getImportUrl(this))
+            } catch (e: Throwable) {
+                val at = System.currentTimeMillis()
+                val status = "检测失败：${e.message ?: e.javaClass.simpleName}"
+                Prefs.setCodeSyncLast(this, at, status)
+                CodeSync.Result(false, emptyList(), Prefs.getCodes(this).size, status, at)
+            }
+            runOnUiThread {
+                checkingCodeSync = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                refreshSyncInfo()
+                if (!r.ok) {
+                    val reason = r.status.removePrefix("检测失败：")
+                    AlertDialog.Builder(this)
+                        .setTitle("检测兑换码更新失败")
+                        .setMessage("$reason\n\n请检查网络后重试；也可以在「从网络导入」里换成任意可直接访问的兑换码文件网址。")
+                        .setPositiveButton("知道了", null)
+                        .show()
+                    return@runOnUiThread
+                }
+                if (r.added.isNotEmpty()) {
+                    rebuildCodeRows(Prefs.getCodes(this))
+                    AlertDialog.Builder(this)
+                        .setTitle("发现 ${r.added.size} 个新兑换码")
+                        .setMessage("已自动加入下方兑换码列表：\n${r.added.joinToString("\n")}\n\n当前共 ${r.localCount} 个兑换码。")
+                        .setPositiveButton("知道了", null)
+                        .show()
+                } else {
+                    toast("兑换码已是最新（本地 ${r.localCount} 个）")
+                }
+            }
+        }, "js-code-sync").start()
+    }
+
+    /** 定时检测在后台改了本地兑换码时，同步刷新表格；界面有未保存的编辑或正在输入时不覆盖 */
+    private fun reloadCodeRowsIfPrefsChanged() {
+        if (!::codeRowsBox.isInitialized) return
+        val saved = Prefs.getCodesRaw(this)
+        if (saved == lastSeenPrefsCodesRaw) return
+        lastSeenPrefsCodesRaw = saved
+        if (codeRows.any { it.et.hasFocus() }) return
+        if (currentCodesRaw() != lastRenderedCodesRaw) return
+        rebuildCodeRows(Prefs.getCodes(this))
+    }
+
+    /** 记录「当前界面行」与「本地存储」已对齐，避免 ticker 把未保存的编辑当成外部改动 */
+    private fun markCodesSynced() {
+        lastRenderedCodesRaw = currentCodesRaw()
+        lastSeenPrefsCodesRaw = Prefs.getCodesRaw(this)
     }
 
     private fun refreshLog() {
@@ -1167,7 +1375,7 @@ class MainActivity : Activity() {
             C_OK,
             "数据与联网",
             "· 配置、日志与兑换结果只保存在本机，不会上传。\n" +
-                "· 仅三种操作会联网：粘贴分享链接解析 AppID、「从网络导入兑换码」、「检测更新」。\n" +
+                "· 仅以下操作会联网：粘贴分享链接解析 AppID、「从网络导入兑换码」、「兑换码更新检测」（定时或手动拉取兑换码文件）、「检测更新」。\n" +
                 "· 请仅用于个人账号的日常领券，若触发安全验证请停止使用。"
         )
         addSection(
@@ -1445,6 +1653,7 @@ class MainActivity : Activity() {
         val list = codes.ifEmpty { listOf("") }
         for (c in list) addCodeRow(c)
         lastCodeResultSig = ""
+        markCodesSynced()
         refreshCodeResults()
     }
 
@@ -1500,7 +1709,7 @@ class MainActivity : Activity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             background = roundedRect(C_INPUT_BG, 10, C_BORDER, 1)
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            setText(DEFAULT_IMPORT_URL)
+            setText(Prefs.getImportUrl(this@MainActivity))
             setSelection(text.length)
         }
         val container = LinearLayout(this).apply {
@@ -1509,7 +1718,7 @@ class MainActivity : Activity() {
         }
         container.addView(TextView(this).apply {
             text = "文件格式：纯文本，每行一个兑换码；# 开头的整行或 # 后面的内容会当作注释忽略。\n" +
-                "默认地址是本仓库里的 codes.txt；如果仓库是私有的，请先把仓库设为公开，或换成任意可直接访问的网址。"
+                "默认地址是本仓库里的 codes.txt；「兑换码更新」的定时 / 手动检测也用这个网址。如果仓库是私有的，请先把仓库设为公开，或换成任意可直接访问的网址。"
             textSize = 12f
             setTextColor(C_TEXT_2)
             setLineSpacing(dp(2).toFloat(), 1f)
@@ -1532,6 +1741,8 @@ class MainActivity : Activity() {
             toast("正在下载兑换码，请稍候…")
             return
         }
+        // 记住这次的网址：之后的「兑换码更新」定时 / 手动检测都用它
+        Prefs.setImportUrl(this, url)
         importingCodes = true
         toast("正在下载兑换码…")
         Thread({
@@ -1700,6 +1911,10 @@ class MainActivity : Activity() {
             toast("时间格式应为「时:分:秒」，例如 00:00:05")
             return false
         }
+        if (Prefs.parseTime(etSyncTime.text.toString().trim()) == null) {
+            toast("兑换码更新检测时间格式应为「时:分:秒」，例如 23:55:00")
+            return false
+        }
         val rawEntry = etAppId.text.toString().trim()
         val codesRaw = currentCodesRaw()
         val enabled = swEnabled.isChecked
@@ -1749,8 +1964,13 @@ class MainActivity : Activity() {
         Prefs.setAppId(this, appId)
         Prefs.setCodesRaw(this, codesRaw)
         Prefs.setEnabled(this, enabled)
+        markCodesSynced()
+        Prefs.setCodeSyncTimeText(this, etSyncTime.text.toString().trim())
+        Prefs.setCodeSyncEnabled(this, swCodeSync.isChecked)
         DailyScheduler.schedule(this)
+        CodeSyncScheduler.schedule(this)
         refreshNext()
+        refreshSyncInfo()
         toast("已保存")
     }
 

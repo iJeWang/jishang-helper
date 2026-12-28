@@ -16,6 +16,9 @@ object Notifier {
     const val CHANNEL_ID = "result"
     private const val NOTIFY_ID = 2001
 
+    /** 定时检测发现新兑换码的通知（与领取结果通知分开，互不覆盖） */
+    const val NOTIFY_ID_CODE_SYNC = 2002
+
     fun ensureChannel(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return
@@ -29,7 +32,7 @@ object Notifier {
         nm.createNotificationChannel(ch)
     }
 
-    fun notify(ctx: Context, title: String, text: String) {
+    fun notify(ctx: Context, title: String, text: String, id: Int = NOTIFY_ID) {
         try {
             if (Build.VERSION.SDK_INT >= 33 &&
                 ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -49,7 +52,7 @@ object Notifier {
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .build()
-            ctx.getSystemService(NotificationManager::class.java)?.notify(NOTIFY_ID, n)
+            ctx.getSystemService(NotificationManager::class.java)?.notify(id, n)
         } catch (_: Throwable) {
             // 通知失败不影响主流程
         }

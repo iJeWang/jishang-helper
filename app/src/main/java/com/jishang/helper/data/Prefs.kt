@@ -8,6 +8,12 @@ import java.net.URLDecoder
 object Prefs {
     private const val NAME = "jishang_prefs"
     private const val K_CODES = "codes_raw"
+    private const val K_IMPORT_URL = "import_url"
+    private const val K_CODE_SYNC_ENABLED = "code_sync_enabled"
+    private const val K_CODE_SYNC_TIME = "code_sync_time"
+    private const val K_CODE_SYNC_NEXT = "code_sync_next"
+    private const val K_CODE_SYNC_LAST_AT = "code_sync_last_at"
+    private const val K_CODE_SYNC_LAST_STATUS = "code_sync_last_status"
     private const val K_APP_ID = "mini_app_id"
     private const val K_TIME = "daily_time"
     private const val K_ENABLED = "daily_enabled"
@@ -57,6 +63,42 @@ object Prefs {
         raw.lineSequence().mapNotNull { parseCodeLine(it) }.distinct().toList()
 
     fun getCodes(ctx: Context): List<String> = parseCodes(getCodesRaw(ctx))
+
+    // ---------- 网络兑换码文件 / 兑换码更新检测（定时 + 手动） ----------
+    /** 「从网络导入」与「兑换码更新检测」共用的默认地址：仓库根目录的 codes.txt（每行一个兑换码，可带 # 注释） */
+    const val DEFAULT_IMPORT_URL = "https://raw.githubusercontent.com/iJeWang/jishang-helper/main/codes.txt"
+
+    /** 兑换码文件网址：在「从网络导入」里填过就以那次为准，否则用默认地址 */
+    fun getImportUrl(ctx: Context): String =
+        sp(ctx).getString(K_IMPORT_URL, "")?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_IMPORT_URL
+
+    fun setImportUrl(ctx: Context, url: String) =
+        sp(ctx).edit().putString(K_IMPORT_URL, url.trim()).apply()
+
+    fun isCodeSyncEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(K_CODE_SYNC_ENABLED, false)
+
+    fun setCodeSyncEnabled(ctx: Context, value: Boolean) =
+        sp(ctx).edit().putBoolean(K_CODE_SYNC_ENABLED, value).apply()
+
+    /** 每天定时检测的时间，默认 23:55:00（赶在次日 00:00:05 定时领取之前把新码补进列表） */
+    fun getCodeSyncTimeText(ctx: Context): String = sp(ctx).getString(K_CODE_SYNC_TIME, "23:55:00") ?: "23:55:00"
+
+    fun setCodeSyncTimeText(ctx: Context, value: String) =
+        sp(ctx).edit().putString(K_CODE_SYNC_TIME, value).apply()
+
+    fun getCodeSyncTime(ctx: Context): Triple<Int, Int, Int> = parseTime(getCodeSyncTimeText(ctx)) ?: Triple(23, 55, 0)
+
+    fun getCodeSyncNext(ctx: Context): Long = sp(ctx).getLong(K_CODE_SYNC_NEXT, 0L)
+
+    fun setCodeSyncNext(ctx: Context, value: Long) =
+        sp(ctx).edit().putLong(K_CODE_SYNC_NEXT, value).apply()
+
+    fun getCodeSyncLastAt(ctx: Context): Long = sp(ctx).getLong(K_CODE_SYNC_LAST_AT, 0L)
+
+    fun getCodeSyncLastStatus(ctx: Context): String = sp(ctx).getString(K_CODE_SYNC_LAST_STATUS, "") ?: ""
+
+    fun setCodeSyncLast(ctx: Context, at: Long, status: String) =
+        sp(ctx).edit().putLong(K_CODE_SYNC_LAST_AT, at).putString(K_CODE_SYNC_LAST_STATUS, status).apply()
 
     // ---------- 小程序 AppID ----------
     /**
