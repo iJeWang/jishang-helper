@@ -1,8 +1,8 @@
-# 极赏助手（JiShang Helper）v1.0.1
+# 极赏助手（JiShang Helper）v1.0.2
 
 纯 Kotlin 原生实现的 Android 个人自用小工具：**每天定时打开支付宝「极赏星球」小程序 → 点「兑换码」→ 填入兑换码 → 领取优惠券**，完成后发系统通知。
 
-- 当前版本：**v1.0.1**（`versionCode 2`）　应用包名：`com.jishang.helper`
+- 当前版本：**v1.0.2**（`versionCode 3`）　应用包名：`com.jishang.helper`
 - 最低系统：Android 8.0（API 26）　targetSdk 33
 - 仓库地址：<https://github.com/iJeWang/jishang-helper>　下载：[Releases 最新版](https://github.com/iJeWang/jishang-helper/releases/latest)
 - 技术栈：Kotlin + Android Framework（无障碍服务 / AlarmManager / WindowManager / Notification），**零第三方依赖，无 AndroidX、无 Compose、无 OCR**
@@ -12,9 +12,10 @@
 
 ## 下载与安装
 
-1. 在 [Releases](https://github.com/iJeWang/jishang-helper/releases/latest) 下载最新 APK（如 `jishang-helper-v1.0.1.apk`）。
+1. 在 [Releases](https://github.com/iJeWang/jishang-helper/releases/latest) 下载最新 APK（如 `jishang-helper-v1.0.2.apk`）。
 2. 允许「安装未知来源应用」后安装，桌面显示**极赏助手**（蓝紫色星球图标）。
 3. 首次打开按下方「使用配置」开启权限即可；后续版本直接覆盖安装（同一签名），本机配置会保留。
+4. 已安装 v1.0.2 及以后版本：在应用内「⋮ → 检测更新」里点「立即更新」即可直接下载新包（显示进度与 MB 数），下载完成自动调起系统安装界面，确认安装即可升级。
 
 > 仅通过本仓库 Releases 发布 APK，源码在 `main` 分支。
 
@@ -33,7 +34,7 @@
 | 结果记录 | 5 秒内读到无障碍可读的「兑换成功」界面 → ✓ 兑换成功并记录券名；否则 → ✗ 兑换失败（详见下节） |
 | 误触保护 | 任务中切到桌面或其它 App 自动暂停并保留进度；点「继续」先识别当前页面再回到兑换码页接着跑 |
 | 右上角「⋮」菜单 | **运行日志**（含「复制诊断」/「清空日志」）、**检测更新**、**软件说明**（卡片式：版本、数据与联网、支付环境提示、风险提示、版权、可复制仓库地址） |
-| 检测更新 | 从源仓库 GitHub Releases 获取最新版本与说明；有新版可前往下载或打开发布页，已最新则提示当前版本，失败可直达 Releases |
+| 检测更新 | 从源仓库 GitHub Releases 获取最新版本与说明；**更新说明按文档排版**（标题、列表、加粗、行内代码、链接，不再直出 Markdown 符号）；有新版可在应用内「立即更新」：弹窗显示下载进度条与 MB 进度，下完按 Release 资产 SHA-256 校验通过后自动调起系统安装器（首次需允许「安装未知应用」，返回后自动继续）；也可打开发布页；已最新则提示当前版本，失败可直达 Releases |
 | 页面诊断 | 悬浮球「🔍 抓页面」保存当前屏幕无障碍结构；失败时自动抓取，配合「复制诊断」排查 |
 | 状态自检 | 无障碍服务、通知权限、精确闹钟、电池优化、悬浮按钮、支付宝安装，一键跳转设置 |
 | 通知与日志 | 结束发系统通知；日志中兑换码脱敏（前 2 后 2） |
@@ -128,7 +129,7 @@ jishang-helper/
 │   │   ├── floating/FloatingBallService.kt     # 悬浮控制球
 │   │   ├── data/                               # Models（状态与结果）、Prefs（本机存储）
 │   │   ├── schedule/                           # 每日精确闹钟与接收器
-│   │   └── util/                               # 无障碍/短链解析/日志/通知/检测更新（UpdateChecker）
+│   │   └── util/                               # 无障碍/短链解析/日志/通知/检测更新（UpdateChecker、AppUpdater 应用内下载、ApkProvider、MarkdownLite 说明排版）
 │   └── res/                                    # 主题、字符串、矢量图标、无障碍配置
 ├── build.gradle.kts / settings.gradle.kts / gradle.properties
 ├── gradlew / gradlew.bat / gradle/wrapper/     # Gradle 7.6.4 Wrapper
@@ -151,6 +152,7 @@ jishang-helper/
 | `WAKE_LOCK` / `RECEIVE_BOOT_COMPLETED` | 定时点亮屏幕；开机重排定时 |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | 引导加入电池优化白名单 |
 | `INTERNET` | 仅用于解析分享短链 AppID、网络导入兑换码、检测更新；不上传本机配置 |
+| `REQUEST_INSTALL_PACKAGES` | 应用内下载更新后调起系统安装器（安装前系统仍会弹确认框，需用户允许「安装未知应用」） |
 
 ---
 

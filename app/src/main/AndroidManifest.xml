@@ -17,6 +17,8 @@
     <!-- 悬浮控制按钮：显示在其他应用上层 + 前台服务保活 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- 应用内下载更新后调起系统安装器（安装前系统仍会弹确认框） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Android 11+ 需要声明才能查询/启动支付宝 -->
     <queries>
@@ -70,6 +72,13 @@
         <service
             android:name=".floating.FloatingBallService"
             android:exported="false" />
+
+        <!-- 把下载好的更新 APK 以 content:// 只读提供给系统安装器 -->
+        <provider
+            android:name=".util.ApkProvider"
+            android:authorities="com.jishang.helper.apk"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!-- 每日定时触发 -->
         <receiver

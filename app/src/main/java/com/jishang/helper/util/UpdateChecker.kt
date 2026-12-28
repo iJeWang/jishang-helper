@@ -28,7 +28,9 @@ object UpdateChecker {
         val notes: String,
         val pageUrl: String,
         /** APK 资产下载地址；没有资产时回退到发布页 */
-        val apkUrl: String
+        val apkUrl: String,
+        /** APK 资产的 SHA-256（来自 Release 资产的 digest 字段，小写；没有时为空串，不做校验） */
+        val apkSha256: String = ""
     )
 
     /** 拉取源仓库最新 Release；失败抛 IOException / 解析异常 */
@@ -74,6 +76,7 @@ object UpdateChecker {
         if (version.isEmpty()) throw IOException("未能识别最新版本号")
 
         var apkUrl = ""
+        var apkSha256 = ""
         val assets = obj.optJSONArray("assets")
         if (assets != null) {
             for (i in 0 until assets.length()) {
@@ -83,6 +86,10 @@ object UpdateChecker {
                     val url = a.optString("browser_download_url").trim()
                     if (url.isNotEmpty()) {
                         apkUrl = url
+                        val digest = a.optString("digest").trim()
+                        if (digest.startsWith("sha256:", ignoreCase = true)) {
+                            apkSha256 = digest.substring(7).trim().lowercase()
+                        }
                         break
                     }
                 }
@@ -94,7 +101,8 @@ object UpdateChecker {
             title = title.ifEmpty { tag.ifEmpty { "v$version" } },
             notes = notes,
             pageUrl = page,
-            apkUrl = apkUrl.ifEmpty { page }
+            apkUrl = apkUrl.ifEmpty { page },
+            apkSha256 = apkSha256
         )
     }
 

@@ -23,8 +23,10 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.method.LinkMovementMethod
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -34,6 +36,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -45,13 +48,17 @@ import com.jishang.helper.data.Status
 import com.jishang.helper.floating.FloatingBallService
 import com.jishang.helper.schedule.DailyScheduler
 import com.jishang.helper.util.AccessibilityUtil
+import com.jishang.helper.util.AppUpdater
 import com.jishang.helper.util.LinkResolver
+import com.jishang.helper.util.MarkdownLite
 import com.jishang.helper.util.Notifier
 import com.jishang.helper.util.UpdateChecker
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 /**
  * 单页面板（纯 Android Framework 控件，无第三方依赖）：
@@ -124,6 +131,13 @@ class MainActivity : Activity() {
     @Volatile
     private var checkingUpdate = false
 
+    /** 当前正在进行的应用内更新下载（非空 = 正在下载） */
+    @Volatile
+    private var updatingDownload: AppUpdater.Handle? = null
+
+    /** 已下载完、等用户允许「安装未知应用」后要接着安装的更新包 */
+    private var pendingInstallApk: File? = null
+
     @Volatile
     private var importingCodes = false
 
@@ -159,6 +173,13 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // 从「安装未知应用」设置页返回后，继续安装已下载好的更新包
+        pendingInstallApk?.let { apk ->
+            if (AppUpdater.canInstallPackages(this)) {
+                pendingInstallApk = null
+                if (apk.isFile) installUpdateApk(apk)
+            }
+        }
         if (Prefs.isEnabled(this)) DailyScheduler.schedule(this)
         syncFloatingBall()
         refreshStatuses()
@@ -863,23 +884,156 @@ class MainActivity : Activity() {
         }, "js-update-check").start()
     }
 
-    /** 有新版本时的弹窗：显示版本号与 Release 更新说明，可前往下载 APK */
+    /** 有新版本时的弹窗：版本号 + 排版后的 Release 更新说明（Markdown 轻量渲染），可应用内下载或去发布页 */
     private fun showUpdateAvailableDialog(info: UpdateChecker.ReleaseInfo, current: String) {
         val notes = info.notes.trim()
-        val shownNotes = if (notes.length > 1200) notes.take(1200) + "\n…" else notes
-        val msg = buildString {
-            append("当前版本：v").append(current).append('\n')
-            append("最新版本：").append(info.tagName).append("\n")
-            if (shownNotes.isNotEmpty()) append('\n').append(shownNotes)
-            else append("\n发现新版本，建议前往下载安装。")
-        }
-        AlertDialog.Builder(this)
+        val shownNotes = if (notes.length > 4000) notes.take(4000) + "\n…" else notes
+        val msg = SpannableStringBuilder()
+        msg.append("当前版本：v").append(current).append('\n')
+        msg.append("最新版本：").append(info.tagName).append('\n')
+        msg.append('\n')
+        if (shownNotes.isNotEmpty()) msg.append(MarkdownLite.render(shownNotes))
+        else msg.append("发现新版本，建议前往下载安装。")
+        val canInAppDownload = info.apkUrl.startsWith("http", ignoreCase = true) &&
+            info.apkUrl.endsWith(".apk", ignoreCase = true)
+        val dlg = AlertDialog.Builder(this)
             .setTitle("发现新版本 ${info.tagName}")
             .setMessage(msg)
-            .setPositiveButton("前往下载") { _, _ -> openExternalUrl(info.apkUrl) }
+            .setPositiveButton(if (canInAppDownload) "立即更新" else "前往下载") { _, _ ->
+                if (canInAppDownload) startUpdateDownload(info) else openExternalUrl(info.apkUrl)
+            }
             .setNeutralButton("发布页") { _, _ -> openExternalUrl(info.pageUrl) }
             .setNegativeButton("稍后", null)
             .show()
+        // 让说明里的链接可点击
+        try {
+            dlg.findViewById<TextView>(android.R.id.message)?.movementMethod = LinkMovementMethod.getInstance()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 应用内下载更新 APK：弹窗里显示进度条，下完（SHA-256 校验通过）自动调起系统安装器 */
+    private fun startUpdateDownload(info: UpdateChecker.ReleaseInfo) {
+        if (updatingDownload != null) {
+            toast("正在下载更新，请稍候…")
+            return
+        }
+        val dest = AppUpdater.updateFile(this)
+        val handle = AppUpdater.Handle()
+        updatingDownload = handle
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(18), dp(24), dp(4))
+        }
+        val tvStatus = TextView(this).apply {
+            textSize = 15f
+            setTextColor(C_TEXT)
+            text = "正在下载更新…"
+        }
+        val tvDetail = TextView(this).apply {
+            textSize = 13f
+            setTextColor(C_TEXT_2)
+            text = "0%"
+        }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progress = 0
+        }
+        content.addView(tvStatus)
+        content.addView(tvDetail, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+        content.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("正在下载 ${info.tagName}")
+            .setView(content)
+            .setNegativeButton("取消") { _, _ -> handle.cancel() }
+            .setOnCancelListener { handle.cancel() }
+            .show()
+
+        val mb = 1024f * 1024f
+        Thread({
+            var err: String? = null
+            try {
+                AppUpdater.download(info.apkUrl, dest, info.apkSha256, handle) { done, total ->
+                    runOnUiThread {
+                        if (updatingDownload !== handle) return@runOnUiThread
+                        val frac = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+                        bar.progress = (frac * 1000).toInt()
+                        if (total > 0) {
+                            tvStatus.text = "正在下载更新… ${(frac * 100).toInt()}%"
+                            tvDetail.text = String.format(Locale.US, "%.2f MB / %.2f MB", done / mb, total / mb)
+                        } else {
+                            tvStatus.text = "正在下载更新…"
+                            tvDetail.text = String.format(Locale.US, "%.2f MB", done / mb)
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                err = e.message ?: e.javaClass.simpleName
+            }
+            runOnUiThread {
+                if (updatingDownload !== handle) return@runOnUiThread
+                updatingDownload = null
+                try {
+                    if (dlg.isShowing) dlg.dismiss()
+                } catch (_: Throwable) {
+                }
+                if (handle.cancelled) {
+                    if (!isFinishing && !isDestroyed) toast("已取消下载")
+                    return@runOnUiThread
+                }
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (err != null) showUpdateDownloadFailedDialog(info, err)
+                else installUpdateApk(dest)
+            }
+        }, "js-update-download").start()
+    }
+
+    /** 更新包下载失败的弹窗：可重试，或改用浏览器下载 */
+    private fun showUpdateDownloadFailedDialog(info: UpdateChecker.ReleaseInfo, err: String) {
+        AlertDialog.Builder(this)
+            .setTitle("下载失败")
+            .setMessage("更新包下载失败：$err\n\n可以重试，或改用浏览器下载。")
+            .setPositiveButton("重试") { _, _ -> startUpdateDownload(info) }
+            .setNeutralButton("浏览器下载") { _, _ -> openExternalUrl(info.apkUrl) }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    /** 调起系统安装器安装已下载的更新包；没授权「安装未知应用」时先引导去设置，返回后自动继续 */
+    private fun installUpdateApk(apk: File) {
+        if (!apk.isFile) {
+            toast("更新包不存在，请重新下载")
+            return
+        }
+        if (!AppUpdater.canInstallPackages(this)) {
+            pendingInstallApk = apk
+            AlertDialog.Builder(this)
+                .setTitle("需要允许安装更新")
+                .setMessage("系统要求先允许极赏助手安装应用。\n\n点「去设置」打开「安装未知应用」开关，返回后会自动继续安装。")
+                .setPositiveButton("去设置") { _, _ ->
+                    try {
+                        startActivity(AppUpdater.unknownSourcesSettingsIntent(this))
+                    } catch (_: Throwable) {
+                        toast("请到系统设置 → 应用 → 极赏助手 → 安装未知应用 中允许")
+                    }
+                }
+                .setNegativeButton("取消") { _, _ -> pendingInstallApk = null }
+                .setOnCancelListener { pendingInstallApk = null }
+                .show()
+            return
+        }
+        try {
+            startActivity(AppUpdater.installIntent(apk))
+            toast("下载完成，请在系统安装界面确认安装")
+        } catch (e: Throwable) {
+            AlertDialog.Builder(this)
+                .setTitle("无法调起安装")
+                .setMessage("更新包已下载到：\n${apk.absolutePath}\n\n请手动打开安装（${e.message ?: e.javaClass.simpleName}）。")
+                .setPositiveButton("知道了", null)
+                .show()
+        }
     }
 
     /** 用浏览器打开外部链接；没有浏览器时把地址复制到剪贴板 */
