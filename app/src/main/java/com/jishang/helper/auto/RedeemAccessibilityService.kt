@@ -159,6 +159,9 @@ class RedeemAccessibilityService : AccessibilityService() {
     private var floatingWindowNoted = false
 
     private var foreignStreak = 0
+    /** 连续看到的“别的应用”包名 / 首次看到的时刻：同一个目标要持续出现一段时间才算真的切走，避免窗口切换时闪一下桌面就误暂停 */
+    private var foreignPkg: String? = null
+    private var foreignSince = 0L
 
     // 仅会话线程访问的缓存
     private val foreignAppCache = HashMap<String, Boolean>()
@@ -190,8 +193,8 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     fun resumeSession() {
         if (!running || !paused) return
-        // 若当前不在支付宝（例如被暂停在别的应用/桌面）：先回桌面，
-        // 由主循环重新识别页面后再以全屏方式拉起支付宝；避免部分 ROM（Flyme 小窗）把浮窗状态带过来。
+        // 若当前不在支付宝（例如被暂停在别的应用/桌面）：先回到桌面让开别的应用，
+        // 由主循环重新识别页面后再用 AppID 拉起支付宝；若本来就在支付宝里（含小窗），直接原地恢复，不退出重进。
         try {
             val pkg = safeRoot()?.packageName?.toString() ?: ""
             if (pkg != ALIPAY_PKG) {
@@ -289,25 +292,35 @@ class RedeemAccessibilityService : AccessibilityService() {
         }
         if (pkg == ALIPAY_PKG) {
             reachedAlipay = true
-            foreignStreak = 0
+            resetForeignWatch()
             return
         }
         if (!reachedAlipay) return
         if (pkg.isEmpty() || pkg == packageName) {
-            foreignStreak = 0
+            resetForeignWatch()
             return
         }
         if (SystemClock.uptimeMillis() < ignoreForeignUntil) {
-            foreignStreak = 0
+            resetForeignWatch()
             return
         }
         if (!isForeignApp(pkg)) {
-            foreignStreak = 0
+            resetForeignWatch()
             return
         }
-        foreignStreak++
-        if (foreignStreak >= 3) {
+        // 前台报的是桌面、但屏幕上还留着支付宝的窗口：多半是 Flyme 小窗 ↔ 全屏切换/放大时的过渡帧，不算切走
+        if (pkg == homePkgCache && hasOnScreenAlipayWindow()) return
+        val now = SystemClock.uptimeMillis()
+        if (pkg != foreignPkg) {
+            foreignPkg = pkg
+            foreignSince = now
             foreignStreak = 0
+        }
+        foreignStreak++
+        // 同一个“别的应用”连续出现 ≥3 次、且从第一次看到起持续 ≥1.2 秒才判定切走：
+        // 手动把小窗放大/还原、页面切换的瞬间前台可能闪一下桌面或系统界面，这种一闪而过不算误触
+        if (foreignStreak >= 3 && now - foreignSince >= 1200) {
+            resetForeignWatch()
             Logs.i(
                 this,
                 "检测到已切到其他应用（${appLabel(pkg)}），已自动暂停并保留进度" +
@@ -315,6 +328,43 @@ class RedeemAccessibilityService : AccessibilityService() {
                     "；回到支付宝后点悬浮球「继续」可接着跑"
             )
             pauseSession()
+        }
+    }
+
+    private fun resetForeignWatch() {
+        foreignStreak = 0
+        foreignPkg = null
+        foreignSince = 0L
+    }
+
+    /** 当前屏幕的窗口列表里还有没有支付宝的可见窗口（小窗 ↔ 全屏切换时桌面可能短暂变成活动窗口） */
+    private fun hasOnScreenAlipayWindow(): Boolean {
+        return try {
+            var found = false
+            windows?.forEach { w ->
+                if (found || w == null) return@forEach
+                val r = Rect()
+                try {
+                    w.getBoundsInScreen(r)
+                } catch (_: Throwable) {
+                    return@forEach
+                }
+                if (r.width() <= 0 || r.height() <= 0) return@forEach
+                val root = try {
+                    w.root
+                } catch (_: Throwable) {
+                    null
+                } ?: return@forEach
+                val p = try {
+                    root.packageName?.toString()
+                } catch (_: Throwable) {
+                    null
+                }
+                if (p == ALIPAY_PKG) found = true
+            }
+            found
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -463,6 +513,8 @@ class RedeemAccessibilityService : AccessibilityService() {
         ignoreForeignUntil = 0L
         progressText = ""
         foreignStreak = 0
+        foreignPkg = null
+        foreignSince = 0L
         submittedCode = null
         floatingWindowNoted = false
         running = true
@@ -543,9 +595,10 @@ class RedeemAccessibilityService : AccessibilityService() {
                             break
                         }
                         needEnter = false
-                        progressText = "第 ${idx + 1}/${codes.size} 个兑换码 ${Prefs.maskCode(code)}"
-                        Logs.i(this, "— 第 ${idx + 1}/${codes.size} 个兑换码：${Prefs.maskCode(code)}")
                     }
+                    // 每个码开始前都记一行（原地继续兑换时不会重新进入页面，靠这行对应下面的提交/结果）
+                    progressText = "第 ${idx + 1}/${codes.size} 个兑换码 ${Prefs.maskCode(code)}"
+                    Logs.i(this, "— 第 ${idx + 1}/${codes.size} 个兑换码：${Prefs.maskCode(code)}")
                     val r: RedeemResult = try {
                         redeemOne(code)
                     } catch (e: CancelledException) {
@@ -1194,6 +1247,7 @@ class RedeemAccessibilityService : AccessibilityService() {
         var clicks = 0
         var lastEntryClickAt = 0L
         var planetSeenAt = 0L
+        val triedEntries = HashSet<String>()
         while (tNow() < deadline) {
             checkActive()
             dismissPopups()
@@ -1219,10 +1273,11 @@ class RedeemAccessibilityService : AccessibilityService() {
                     pause(600)
                     if (findCodeInput() != null) return true
                 }
-                if (clicks < 6 && now - lastEntryClickAt > 5000) {
-                    val entry = findTextNode(ENTRY_KEYWORDS, excludes = ENTRY_EXCLUDES)
-                    if (entry != null && !isEditable(entry)) {
-                        Logs.i(this, "点击“${nodeText(entry).take(12)}”入口")
+                if (clicks < 8 && now - lastEntryClickAt > 1800) {
+                    val entry = findEntryCandidate(triedEntries)
+                    if (entry != null) {
+                        triedEntries.add(entryKey(entry))
+                        Logs.i(this, "点击“${nodeText(entry).trim().take(12)}”入口")
                         clickNode(entry)
                         clicks++
                         lastEntryClickAt = tNow()
@@ -1241,6 +1296,12 @@ class RedeemAccessibilityService : AccessibilityService() {
 
     private fun redeemOne(code: String): RedeemResult {
         submittedCode = null
+        // 上一次兑换的成功界面还留在屏幕上：先点「再次兑换」原地回到输入状态继续，
+        // 不点「关闭」、不退出小程序、更不重新拉起支付宝
+        var continuedFromResult = false
+        if (isResultUiVisible(alipayNodes())) {
+            continuedFromResult = continueFromResultUi()
+        }
         if (findCodeInput() == null && !ensureRedeemPage()) {
             autoDump("redeem:no-input-page")
             throw IllegalStateException("无法回到兑换码输入页")
@@ -1261,7 +1322,23 @@ class RedeemAccessibilityService : AccessibilityService() {
             return RedeemResult(code, Status.ERROR, "找不到兑换码输入框")
         }
 
-        // 2) 填入兑换码
+        // 2) 此时只有「再次兑换」而没有「兑换 / 立即兑换」等按钮：说明对话框还停在“上一次兑换成功”后的状态。
+        //    先清掉输入框里可能残留的旧兑换码、点一次「再次兑换」让它回到可输入新码的状态（输入框已清空，不会重复提交）。
+        if (!continuedFromResult &&
+            findSubmitNode(SUBMIT_PRIMARY) == null && findSubmitNode(SUBMIT_SECONDARY) == null
+        ) {
+            val againBtn = findSubmitNode(RE_ENTRY_TEXTS)
+            if (againBtn != null) {
+                Logs.i(this, "点击“${nodeText(againBtn).trim().take(8)}”回到输入状态")
+                setNodeText(edit, "")
+                clickNode(againBtn)
+                pause(600)
+                val fresh = waitCodeInput(2500)
+                edit = fresh ?: (if (ensureRedeemPage()) waitCodeInput(3000) else null) ?: edit
+            }
+        }
+
+        // 3) 填入兑换码
         if (!setNodeText(edit, code)) {
             clickNode(edit)
             pause(500)
@@ -1273,8 +1350,8 @@ class RedeemAccessibilityService : AccessibilityService() {
         }
         pause(350)
 
-        // 3) 点击兑换按钮（按钮可能晚一点点出现/变可用，最多等 3 秒）
-        val submit = waitForSubmit(3000)
+        // 4) 点击兑换按钮（「兑换」类按钮可能晚一点点出现/变可用；上一次成功后按钮文字会变成「再次兑换」，同样算提交按钮）
+        val submit = waitForSubmit(3500)
         if (submit == null) {
             autoDump("redeem:no-submit")
             return RedeemResult(code, Status.ERROR, "找不到兑换按钮")
@@ -1315,7 +1392,10 @@ class RedeemAccessibilityService : AccessibilityService() {
         val deadline = tNow() + timeoutMs
         while (tNow() < deadline) {
             checkActive()
-            val s = findSubmitNode(SUBMIT_PRIMARY) ?: findSubmitNode(SUBMIT_SECONDARY)
+            // 优先真正的「兑换」类按钮；上一次兑换成功后按钮文字会变成「再次兑换」，同样可以作为提交按钮
+            val s = findSubmitNode(SUBMIT_PRIMARY)
+                ?: findSubmitNode(SUBMIT_SECONDARY)
+                ?: findSubmitNode(RE_ENTRY_TEXTS)
             if (s != null) return s
             pause(300)
         }
@@ -1349,24 +1429,33 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 确保已经进入「极赏星球」的兑换码输入页——无论此刻停在哪：
+     * 确保当前停在「极赏星球」的兑换码输入页——无论此刻停在哪，都尽量原地解决、不退出小程序/支付宝：
      *  - 已在兑换码输入页 → 直接 true
-     *  - 在极赏星球自己的页面（首页 / 弹窗 / 兑换结果页…）→ 先点“再次兑换 / 兑换码入口 / 点击输入”，不行再按一次返回（仅限确认的深层页面）
-     *  - 在支付宝首页 / 搜索结果页 / 别的 App / 桌面 → 用 AppID 的 URL Scheme 直接重新拉起（openPlanet 内含支付宝搜索兜底）
-     * 绝不盲按返回：支付宝首页按返回会退到桌面（上一版“暂停后继续会退回桌面”的根因之一）。
+     *  - 上一次兑换的“成功界面”还留在屏幕上（兑换成功 / 去查看 / 再次兑换）→ 先点「再次兑换」原地回到输入状态
+     *  - 在极赏星球自己的页面（首页等）→ 先点「兑换码」入口、点输入框占位提示；**不按返回**
+     *    （用 AppID Scheme 冷启动进来的小程序是根页面，按返回会直接退出支付宝回到桌面，触发误触暂停）
+     *  - 只有“不是极赏星球语境”的支付宝深层页面（如搜索结果页）才按一次返回
+     *  - 在支付宝首页 / 别的 App / 桌面、或上面都没走通 → 才用 AppID 的 URL Scheme 重新拉起（openPlanet 内含搜索兜底）
      */
     private fun ensureRedeemPage(): Boolean {
         if (findCodeInput() != null) return true
         val pkg = currentTopPkg()
         if (pkg == ALIPAY_PKG) {
+            // 1) 成功界面还在：优先点「再次兑换」原地继续（绝不能先点“关闭”把它关掉）
+            if (isResultUiVisible(alipayNodes())) {
+                if (continueFromResultUi()) return true
+                if (findCodeInput() != null) return true
+            }
+            // 2) 普通提示/广告弹窗才去关闭（dismissPopups 自己也会避开成功界面和顶部胶囊）
             dismissPopups()
             if (findCodeInput() != null) return true
             val texts = collectTexts()
             val atHomeOrResults = looksLikeAlipayHome(texts) || looksLikeResultsPage()
             if (!atHomeOrResults) {
-                // 极赏星球自己的页面，或支付宝里的其他深层页面：先试着直接点回兑换码页
-                if (tryReachCodeInput(3000)) return true
-                if (looksLikeDeepAlipayPage()) {
+                // 3) 先原地找回兑换码页：再次兑换 → 兑换码入口 → 点击输入
+                if (tryReachCodeInput(5000)) return true
+                // 4) 极赏星球语境里绝不按返回（可能直接退出小程序/支付宝）；只有别的支付宝深层页才返回一次
+                if (!hasPlanetContext(texts) && looksLikeDeepAlipayPage()) {
                     Logs.i(this, "尝试返回上一级页面…")
                     try {
                         performGlobalAction(GLOBAL_ACTION_BACK)
@@ -1381,37 +1470,178 @@ class RedeemAccessibilityService : AccessibilityService() {
         return openPlanet(Prefs.getAppId(this)) && waitCodeInput(3000) != null
     }
 
+    /** 页面文字里有没有「极赏星球」语境（小程序名 / 兑换相关文字 / 输入框提示） */
+    private fun hasPlanetContext(texts: List<String>): Boolean {
+        return texts.any { it.contains(PLANET) } ||
+            texts.any { t -> CODE_PAGE_WORDS.any { t.contains(it) } } ||
+            texts.any { t -> INPUT_HINTS.any { t.contains(it) } }
+    }
+
+    /**
+     * 上一次兑换的「成功界面」（结果层）是否还在屏幕上：
+     * 与 detectSuccessPage 同一套特征——“兑换成功…” + （再次兑换 / 去查看 / 我的卡包…），或 “再次兑换” + “去查看”。
+     */
+    private fun isResultUiVisible(nodes: List<AccessibilityNodeInfo>): Boolean {
+        val vis = nodes.filter { isVisible(it) }
+        if (vis.isEmpty()) return false
+        val successNode = vis.firstOrNull { n -> SUCCESS_WORDS.any { nodeText(n).contains(it) } }
+        val againNode = vis.firstOrNull { nodeText(it) == "再次兑换" }
+        val viewNode = vis.firstOrNull { n ->
+            val t = nodeText(n)
+            t == "去查看" || t.contains("查看优惠券")
+        }
+        val hasCardbag = vis.any { nodeText(it).contains("我的卡包") }
+        return (successNode != null && (againNode != null || viewNode != null || hasCardbag)) ||
+            (againNode != null && viewNode != null)
+    }
+
+    /** 当前屏幕上的「再次兑换 / 继续兑换 / 再兑一次」按钮节点（优先可点击的） */
+    private fun findAgainNode(nodes: List<AccessibilityNodeInfo> = alipayNodes()): AccessibilityNodeInfo? {
+        val hits = nodes.filter { n ->
+            isVisible(n) && !isEditable(n) && nodeText(n).trim() in RE_ENTRY_TEXTS
+        }
+        if (hits.isEmpty()) return null
+        return hits.firstOrNull { isClickableSelfOrAncestor(it) } ?: hits.first()
+    }
+
+    /** 屏幕上有没有可用的兑换/继续按钮（兑换类文字或“再次兑换”） */
+    private fun hasRedeemButton(nodes: List<AccessibilityNodeInfo>): Boolean {
+        return nodes.any { n ->
+            isVisible(n) && n.isEnabled && !isEditable(n) &&
+                (nodeText(n).trim() in SUBMIT_PRIMARY || nodeText(n).trim() in SUBMIT_SECONDARY || nodeText(n).trim() in RE_ENTRY_TEXTS)
+        }
+    }
+
+    /**
+     * 成功界面还在屏幕上时，原地回到兑换码输入状态继续下一个码：
+     * 优先点「再次兑换」（小程序自带的继续入口），没有/点不动才点结果层自己的「关闭」（排除顶部胶囊）；
+     * 绝不按返回、也绝不重新拉起小程序。返回 true 表示输入框已经可用。
+     */
+    private fun continueFromResultUi(): Boolean {
+        val start = tNow()
+        var clicks = 0
+        while (tNow() - start < 4500) {
+            checkActive()
+            val nodes = alipayNodes()
+            if (!isResultUiVisible(nodes)) {
+                // 成功界面已收起：等输入框渲染出来（对话框有淡入动画）
+                return waitCodeInput(2000) != null
+            }
+            if (clicks >= 1 && findCodeInput() != null && hasRedeemButton(nodes)) {
+                // 点过之后输入框 + 按钮都已就绪（成功字样可能还在收尾）：可以直接输入下一个码
+                return true
+            }
+            val again = findAgainNode(nodes)
+            if (again != null && clicks < 2) {
+                if (clicks == 0) Logs.i(this, "点击“${nodeText(again).trim().take(10)}”继续兑换")
+                clickNode(again)
+                clicks++
+                pause(700)
+                continue
+            }
+            if (again == null && clicks < 2 && clickResultSheetClose(nodes)) {
+                clicks++
+                pause(600)
+                continue
+            }
+            pause(250)
+        }
+        return findCodeInput() != null
+    }
+
+    /** 点结果层自己的「关闭」（排除小程序顶部胶囊，避免退出小程序）；点了返回 true */
+    private fun clickResultSheetClose(nodes: List<AccessibilityNodeInfo>): Boolean {
+        for (n in nodes) {
+            if (!isVisible(n) || isEditable(n) || !isClickableSelfOrAncestor(n)) continue
+            val t = nodeText(n).trim()
+            if (POPUP_CLOSE_TEXTS.none { t == it }) continue
+            val r = Rect()
+            try {
+                n.getBoundsInScreen(r)
+            } catch (_: Throwable) {
+                continue
+            }
+            if (isMiniProgramCapsuleClose(r, nodes)) continue
+            Logs.i(this, "收起成功弹层：$t（y=${r.centerY()}px）")
+            clickNode(n)
+            return true
+        }
+        return false
+    }
+
     /** 在“极赏星球”相关页面里尝试点回兑换码输入页：再次兑换 → 兑换码入口 → 点击输入 */
     private fun tryReachCodeInput(timeoutMs: Long): Boolean {
         val deadline = tNow() + timeoutMs
+        val triedEntries = HashSet<String>()
         while (tNow() < deadline) {
             checkActive()
+            if (findCodeInput() != null) return true
+            if (isResultUiVisible(alipayNodes()) && continueFromResultUi()) return true
             dismissPopups()
             if (findCodeInput() != null) return true
-            val again = findTextNode(RE_ENTRY_TEXTS)
-            if (again != null && !isEditable(again)) {
-                Logs.i(this, "点击“${nodeText(again).take(10)}”")
+            val again = findAgainNode()
+            if (again != null) {
+                Logs.i(this, "点击“${nodeText(again).trim().take(10)}”")
                 clickNode(again)
-                pause(800)
-                if (waitCodeInput(1500) != null) return true
+                pause(600)
+                if (waitCodeInput(2000) != null) return true
             }
             if (findCodeInput() != null) return true
-            val entry = findTextNode(ENTRY_KEYWORDS, excludes = ENTRY_EXCLUDES)
-            if (entry != null && !isEditable(entry)) {
-                Logs.i(this, "点击“${nodeText(entry).take(12)}”入口")
+            val entry = findEntryCandidate(triedEntries)
+            if (entry != null) {
+                triedEntries.add(entryKey(entry))
+                Logs.i(this, "点击“${nodeText(entry).trim().take(12)}”入口")
                 clickNode(entry)
-                pause(900)
-                if (waitCodeInput(1500) != null) return true
+                // 入口可能打开新页面/弹层，webview 渲染需要时间：给足 3 秒
+                if (waitCodeInput(3000) != null) return true
+                continue
             }
             val hint = findTextNode(INPUT_HINTS)
-            if (hint != null) {
+            if (hint != null && !isEditable(hint)) {
                 clickNode(hint)
-                pause(600)
-                if (waitCodeInput(1500) != null) return true
+                pause(500)
+                if (waitCodeInput(2000) != null) return true
             }
-            pause(300)
+            pause(200)
         }
         return false
+    }
+
+    /**
+     * 极赏星球页面上的「兑换码」入口候选：
+     * 页面里常同时有“兑换码”标题和“输入兑换码领专属优惠”这类副标题，文本包含“兑换码”的节点不止一个；
+     * 按「文本正好是兑换码 > 可点击 > 文本短 > 带输入兑换码字样」打分，优先点真正的入口，点过的候选本轮不再重复点。
+     */
+    private fun findEntryCandidate(tried: Set<String>): AccessibilityNodeInfo? {
+        val cands = alipayNodes().filter { n ->
+            if (!isVisible(n) || isEditable(n)) return@filter false
+            val t = nodeText(n).trim()
+            if (t.isEmpty() || t.length > 24) return@filter false
+            if (ENTRY_EXCLUDES.any { t.contains(it) }) return@filter false
+            ENTRY_KEYWORDS.any { t.contains(it) }
+        }
+        if (cands.isEmpty()) return null
+        val sorted = cands.sortedByDescending { n ->
+            val t = nodeText(n).trim()
+            var score = 0
+            when {
+                t == "兑换码" -> score += 60
+                t.contains("输入兑换码") -> score += 20
+                t.length <= 8 -> score += 15
+            }
+            if (isClickableSelfOrAncestor(n)) score += 30
+            score
+        }
+        return sorted.firstOrNull { entryKey(it) !in tried }
+    }
+
+    private fun entryKey(n: AccessibilityNodeInfo): String {
+        val r = Rect()
+        try {
+            n.getBoundsInScreen(r)
+        } catch (_: Throwable) {
+        }
+        return "${nodeText(n).trim()}#${r.centerX() / 24},${r.centerY() / 24}"
     }
 
     private fun findSubmitNode(words: List<String>): AccessibilityNodeInfo? {
@@ -1718,6 +1948,9 @@ class RedeemAccessibilityService : AccessibilityService() {
         // 已经在兑换码输入页（弹层里有输入框 + “兑换”按钮）时不再去点任何“关闭”，免得把兑换弹层关掉
         if (findCodeInput() != null) return
         val nodes = alipayNodes()
+        // 兑换成功的结果层不动：它上面的「再次兑换」就是原地继续兑换的入口，由 continueFromResultUi 优先去点；
+        // 这里若把“关闭”点掉，就会把“再次兑换”一起关没，只能退出/重进小程序
+        if (isResultUiVisible(nodes)) return
         val visibleTexts = ArrayList<String>()
         for (n in nodes) {
             if (isVisible(n)) {
@@ -1939,26 +2172,24 @@ class RedeemAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 启动支付宝前先回到桌面：部分 ROM（如 Flyme 的“小窗模式”）会在别的应用里启动另一个应用时
-     * 把它以浮窗/小窗打开，导致窗口宽度、状态栏/标题栏坐标全部与全屏不同（胶囊关闭误点、结果卡片找不到）。
-     * 从桌面启动则保持全屏；同时放宽误触检测的过渡时间，避免回桌面被当成“切到别的应用”。
+     * 拉起支付宝 / 小程序之前的准备：放宽误触检测的过渡时间
+     * （从拉起 → 支付宝窗口出现 → 进入兑换码页期间，前台可能短暂是桌面/系统界面，不能被当成“切到别的应用”）。
+     *
+     * 这里不再先按 Home 回桌面：
+     *  - 实测（Meizu 20 Pro / Android 16）先回桌面再拉起，Flyme 仍会把支付宝开成小窗——小窗来自系统的
+     *    「应用小窗 → 轻量打开 → 应用间跳转」（从应用 A 跳到应用 B 时以小窗打开），回桌面再拉起同样算跨应用启动；
+     *  - 而且在支付宝里按 Home 再拉起 = 肉眼可见地“退出支付宝又重进”，正是要避免的多余动作。
+     * 要全屏请在系统设置里关闭“应用间跳转”的小窗打开（见 waitForAlipay 的小窗日志提示）。
      */
     private fun leaveOtherAppBeforeOpeningAlipay() {
-        try {
-            val pkg = currentTopPkg()
-            val home = homePackageName()
-            ignoreForeignUntil = SystemClock.uptimeMillis() + 12_000
-            if (home.isNotEmpty() && pkg.isNotEmpty() && pkg != home) {
-                performGlobalAction(GLOBAL_ACTION_HOME)
-                Logs.i(this, "先回到桌面，再打开支付宝（避免被系统以小窗/浮窗方式打开）")
-                pause(650)
-            }
-        } catch (_: Throwable) {
-            ignoreForeignUntil = SystemClock.uptimeMillis() + 12_000
-        }
+        ignoreForeignUntil = SystemClock.uptimeMillis() + 12_000
     }
 
-    /** 支付宝窗口是否明显小于全屏（小窗/浮窗/分屏），用于日志提醒 */
+    /**
+     * 支付宝窗口是否明显小于全屏（小窗/浮窗），用于日志提醒。
+     * 只认“足够大、占屏相当比例”的窗口：弹出的对话框/提示条本身也小，不能当成小窗；
+     * 实测 Flyme 小窗约 810~850 x 1397~1467（屏幕 1080x2252），宽约 75%~79%、高约 62%~65%。
+     */
     private fun alipayFloatingWindowBounds(): Rect? {
         try {
             val dm = resources.displayMetrics
@@ -1982,9 +2213,10 @@ class RedeemAccessibilityService : AccessibilityService() {
                 } catch (_: Throwable) {
                     return@forEach
                 }
-                if (r.width() > 0 && r.height() > 0 &&
-                    (r.width() < dm.widthPixels * 0.92f || r.height() < dm.heightPixels * 0.70f)
-                ) hit = r
+                if (r.width() <= 0 || r.height() <= 0) return@forEach
+                val bigEnough = r.width() >= dm.widthPixels * 0.45f && r.height() >= dm.heightPixels * 0.35f
+                val smaller = r.width() < dm.widthPixels * 0.92f || r.height() < dm.heightPixels * 0.70f
+                if (bigEnough && smaller) hit = r
             }
             return hit
         } catch (_: Throwable) {
@@ -2334,7 +2566,7 @@ class RedeemAccessibilityService : AccessibilityService() {
     private fun waitForAlipay(timeoutMs: Long): Boolean {
         val deadline = tNow() + timeoutMs
         // 刚主动拉起支付宝的这段时间里，前台还是桌面 / 过渡页都属正常；
-        // 把误触保护的忽略窗口覆盖到这次等待结束（原来的 12 秒比「回桌面 0.65 秒 + 等 12 秒」略短，冷启动慢时会被当成切到别的应用而自动暂停）
+        // 把误触保护的忽略窗口覆盖到这次等待结束（拉起到等待超时之间不能被当成切到别的应用而自动暂停）
         ignoreForeignUntil = maxOf(ignoreForeignUntil, SystemClock.uptimeMillis() + timeoutMs + 2000)
         while (tNow() < deadline) {
             checkActive()
@@ -2344,7 +2576,11 @@ class RedeemAccessibilityService : AccessibilityService() {
                     val fr = alipayFloatingWindowBounds()
                     if (fr != null) {
                         floatingWindowNoted = true
-                        Logs.i(this, "检测到支付宝以小窗/浮窗显示（${fr.width()}x${fr.height()}）；可能影响点击，建议关闭系统的小窗打开设置")
+                        Logs.i(
+                            this,
+                            "检测到支付宝以小窗/浮窗显示（${fr.width()}x${fr.height()}）：这是系统「轻量打开/应用间跳转」把跨应用启动的支付宝开成了小窗，" +
+                                "不影响本次自动兑换，助手会在当前页面直接完成全部兑换；如需全屏可到系统设置 → 辅助功能 → 应用小窗 → 轻量打开 关闭「应用间跳转」"
+                        )
                     }
                 }
                 return true
