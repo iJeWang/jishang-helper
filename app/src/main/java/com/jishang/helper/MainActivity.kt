@@ -48,12 +48,14 @@ import com.jishang.helper.data.Status
 import com.jishang.helper.floating.FloatingBallService
 import com.jishang.helper.schedule.CodeSyncScheduler
 import com.jishang.helper.schedule.DailyScheduler
+import com.jishang.helper.schedule.UpdateScheduler
 import com.jishang.helper.util.AccessibilityUtil
 import com.jishang.helper.util.AppUpdater
 import com.jishang.helper.util.CodeSync
 import com.jishang.helper.util.LinkResolver
 import com.jishang.helper.util.MarkdownLite
 import com.jishang.helper.util.Notifier
+import com.jishang.helper.util.UpdateCenter
 import com.jishang.helper.util.UpdateChecker
 import java.io.File
 import java.time.Instant
@@ -102,6 +104,12 @@ class MainActivity : Activity() {
     private lateinit var etSyncTime: EditText
     private lateinit var tvSyncNext: TextView
     private lateinit var tvSyncStatus: TextView
+    private lateinit var swUpdateTimer: Switch
+    private lateinit var swUpdateOnLaunch: Switch
+    private lateinit var etUpdateTime: EditText
+    private lateinit var tvUpdateNext: TextView
+    private lateinit var tvUpdateStatus: TextView
+    private lateinit var tvUpdatePending: TextView
     private var logDialogTv: TextView? = null
     private var logDialogLast: TextView? = null
     private lateinit var codeRowsBox: LinearLayout
@@ -146,6 +154,9 @@ class MainActivity : Activity() {
     /** 已下载完、等用户允许「安装未知应用」后要接着安装的更新包 */
     private var pendingInstallApk: File? = null
 
+    /** 本次「打开助手」（界面创建后）是否已经自动检查过一次更新：只在启动后第一次 onResume 触发 */
+    private var autoUpdateChecked = false
+
     /** 正在手动检测兑换码更新 */
     @Volatile
     private var checkingCodeSync = false
@@ -156,6 +167,7 @@ class MainActivity : Activity() {
             refreshLog()
             if (::rowFloating.isInitialized) refreshFloatingRow()
             refreshSyncInfo()
+            refreshUpdateInfo()
             reloadCodeRowsIfPrefsChanged()
             handler.postDelayed(this, 800)
         }
@@ -192,6 +204,22 @@ class MainActivity : Activity() {
             }
             saveFromUi()
         }
+        swUpdateTimer.setOnCheckedChangeListener { _, _ ->
+            if (bindingUi) return@setOnCheckedChangeListener
+            // 与其它开关一致：开关变化＝立即保存；更新时间格式不合法时把开关回退到已保存的状态
+            if (Prefs.parseTime(etUpdateTime.text.toString().trim()) == null) {
+                toast("更新检查时间格式应为「时:分:秒」，例如 10:00:00")
+                bindingUi = true
+                swUpdateTimer.isChecked = Prefs.isUpdateTimerEnabled(this)
+                bindingUi = false
+                return@setOnCheckedChangeListener
+            }
+            saveFromUi()
+        }
+        swUpdateOnLaunch.setOnCheckedChangeListener { _, _ ->
+            if (bindingUi) return@setOnCheckedChangeListener
+            saveFromUi()
+        }
     }
 
     override fun onResume() {
@@ -203,17 +231,28 @@ class MainActivity : Activity() {
                 if (apk.isFile) installUpdateApk(apk)
             }
         }
+        // 从「新版本已下载」通知点进来：直接安装已下载的更新包
+        val handledUpdateInstall = handleUpdateInstallIntent()
         if (Prefs.isEnabled(this)) DailyScheduler.schedule(this)
         if (Prefs.isCodeSyncEnabled(this)) CodeSyncScheduler.schedule(this)
+        if (Prefs.isUpdateTimerEnabled(this)) UpdateScheduler.schedule(this)
         syncFloatingBall()
         refreshStatuses()
         refreshNext()
         refreshSyncInfo()
+        refreshUpdateInfo()
         reloadCodeRowsIfPrefsChanged()
         refreshLog()
         handler.postDelayed(ticker, 800)
         // 悬浮服务是异步启动的，稍后再刷新一次状态
         handler.postDelayed({ if (!isFinishing && !isDestroyed) refreshStatuses() }, 600)
+        // 启动助手时自动更新：只在本次打开后第一次 onResume 静默检查一次（刚点了安装通知时跳过）
+        if (!handledUpdateInstall) maybeAutoUpdateOnLaunch()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
     }
 
     override fun onPause() {
@@ -223,6 +262,15 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        // 用户按返回键退出助手（isFinishing=true）且当前没有在跑/暂停的兑换任务：把悬浮球一起收掉，不留在桌面上。
+        // 系统因内存回收销毁界面（isFinishing=false）、或「立即运行」后 moveTaskToBack 切到后台时不动它；
+        // 悬浮开关仍保持开启，下次打开助手 onResume 会自动恢复悬浮球。
+        if (isFinishing && RedeemAccessibilityService.instance?.isBusy() != true) {
+            try {
+                stopService(Intent(this, FloatingBallService::class.java))
+            } catch (_: Throwable) {
+            }
+        }
         super.onDestroy()
     }
 
@@ -525,6 +573,106 @@ class MainActivity : Activity() {
         syncCard.addView(tvSyncStatus, lp(top = 4))
         root.addView(syncCard)
 
+        // ---- 软件更新卡（手动检测 / 每天定时检查更新 / 启动助手时自动更新） ----
+        val updateCard = card()
+        val updateHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        updateHeader.addView(
+            sectionTitleWithInfo("软件更新") { showUpdateInfoDialog() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        updateHeader.addView(TextView(this).apply {
+            text = "立即检查"
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            setPadding(dp(12), dp(6), dp(2), dp(6))
+            setOnClickListener { checkForUpdate() }
+        })
+        updateCard.addView(updateHeader)
+
+        val updateTimerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        updateTimerRow.addView(TextView(this).apply {
+            text = "定时检查更新"
+            textSize = 14f
+            setTextColor(C_TEXT)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        swUpdateTimer = Switch(this)
+        updateTimerRow.addView(swUpdateTimer)
+        updateCard.addView(updateTimerRow, lp(top = 4))
+
+        val updateLaunchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        updateLaunchRow.addView(TextView(this).apply {
+            text = "启动助手时自动更新"
+            textSize = 14f
+            setTextColor(C_TEXT)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        swUpdateOnLaunch = Switch(this)
+        updateLaunchRow.addView(swUpdateOnLaunch)
+        updateCard.addView(updateLaunchRow, lp(top = 2))
+
+        val updateTimeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        updateTimeRow.addView(TextView(this).apply {
+            text = "每天"
+            textSize = 14f
+            setTextColor(C_TEXT_2)
+        })
+        etUpdateTime = EditText(this).apply {
+            setText("10:00:00")
+            textSize = 16f
+            setTextColor(C_TEXT)
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_DATETIME or InputType.TYPE_DATETIME_VARIATION_TIME
+            background = roundedRect(C_INPUT_BG, 10, C_BORDER, 1)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(112), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            }
+        }
+        updateTimeRow.addView(etUpdateTime)
+        updateTimeRow.addView(TextView(this).apply {
+            text = " 检查更新（时:分:秒）"
+            textSize = 13f
+            setTextColor(C_TEXT_2)
+        })
+        updateCard.addView(updateTimeRow, lp(top = 8))
+
+        tvUpdateNext = TextView(this).apply {
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+        }
+        updateCard.addView(tvUpdateNext, lp(top = 6))
+
+        tvUpdateStatus = TextView(this).apply {
+            textSize = 12f
+            setTextColor(C_TEXT_2)
+            setLineSpacing(dp(1).toFloat(), 1f)
+        }
+        updateCard.addView(tvUpdateStatus, lp(top = 4))
+
+        tvUpdatePending = TextView(this).apply {
+            textSize = 13f
+            setTextColor(C_PRIMARY)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(7), 0, dp(2))
+            visibility = View.GONE
+            setOnClickListener { installUpdateApk(AppUpdater.updateFile(this@MainActivity)) }
+        }
+        updateCard.addView(tvUpdatePending)
+        root.addView(updateCard)
+
         // ---- 进入方式卡 ----
         val entryCard = card()
         entryCard.addView(sectionTitleWithInfo("进入方式") { showEntryInfoDialog() })
@@ -674,6 +822,21 @@ class MainActivity : Activity() {
             .show()
     }
 
+    /** 「软件更新」标题后的说明图标：手动 / 定时 / 启动助手时自动更新的行为与安全校验 */
+    private fun showUpdateInfoDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("软件更新 · 说明")
+            .setMessage(
+                "检查来源：GitHub 仓库的正式 Release（api.github.com），只读取版本号、更新说明、APK 下载地址和 SHA-256 校验值，不上传任何数据。\n\n" +
+                    "· 手动检查：点卡片上的「立即检查」或菜单「⋮ → 检测更新」。发现新版本会显示更新说明，可点「立即更新」应用内下载并调起系统安装器。\n" +
+                    "· 定时检查更新：打开开关并保存后，每天到设定时间自动检查一次（默认 10:00:00，时间可改）；发现新版本会自动下载并通过 SHA-256 校验，完成后发系统通知，点通知即可进入安装（安装前系统仍会确认一次）。\n" +
+                    "· 启动助手时自动更新：打开开关后，每次打开助手自动静默检查一次；有新版本直接开始下载，下完自动调起系统安装器；已是最新或检查失败不会打扰，只更新卡片上的「上次检查」。\n\n" +
+                    "更新包只从源仓库 Release 下载并用 Release 自带的 SHA-256 校验，不一致会丢弃；是否允许「安装未知应用」、是否确认安装都由你决定。"
+            )
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
     // ------------------------------------------------------------------ 状态行
 
     private inner class StatusRow {
@@ -731,9 +894,13 @@ class MainActivity : Activity() {
         etAppId.setText(Prefs.getAppId(this))
         swCodeSync.isChecked = Prefs.isCodeSyncEnabled(this)
         etSyncTime.setText(Prefs.getCodeSyncTimeText(this))
+        swUpdateTimer.isChecked = Prefs.isUpdateTimerEnabled(this)
+        swUpdateOnLaunch.isChecked = Prefs.isUpdateOnLaunch(this)
+        etUpdateTime.setText(Prefs.getUpdateTimeText(this))
         val codes = Prefs.parseCodes(Prefs.getCodesRaw(this))
         rebuildCodeRows(codes)
         refreshSyncInfo()
+        refreshUpdateInfo()
     }
 
     private fun refreshStatuses() {
@@ -942,6 +1109,65 @@ class MainActivity : Activity() {
         if (tvSyncStatus.text.toString() != statusText) tvSyncStatus.text = statusText
     }
 
+    /** 软件更新卡：下次定时检查时间（仅开启定时更新时显示）+ 上次检查状态 + 已下载待安装的新版本入口 */
+    private fun refreshUpdateInfo() {
+        if (!::tvUpdateStatus.isInitialized) return
+        // 下次定时检查
+        if (Prefs.isUpdateTimerEnabled(this)) {
+            val trigger = Prefs.getUpdateNext(this)
+            val text = if (trigger <= 0L) {
+                "尚未排程，请点「保存设置」"
+            } else {
+                val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(trigger), ZoneId.systemDefault())
+                val today = ZonedDateTime.now().toLocalDate()
+                val dayText = when (zdt.toLocalDate()) {
+                    today -> "今天"
+                    today.plusDays(1) -> "明天"
+                    else -> zdt.toLocalDate().toString()
+                }
+                "下次检查：$dayText ${zdt.toLocalTime().format(DateTimeFormatter.ofPattern("HH:mm:ss"))}"
+            }
+            if (tvUpdateNext.visibility != View.VISIBLE) tvUpdateNext.visibility = View.VISIBLE
+            if (tvUpdateNext.text.toString() != text) tvUpdateNext.text = text
+        } else if (tvUpdateNext.visibility != View.GONE) {
+            tvUpdateNext.visibility = View.GONE
+        }
+
+        // 上次检查（手动 / 定时 / 启动时自动检查都会更新它）
+        val lastAt = Prefs.getUpdateLastAt(this)
+        val lastStatus = Prefs.getUpdateLastStatus(this)
+        val statusText = if (lastAt <= 0L || lastStatus.isBlank()) {
+            "上次检查：尚未检查"
+        } else {
+            val ts = ZonedDateTime.ofInstant(Instant.ofEpochMilli(lastAt), ZoneId.systemDefault())
+                .format(DateTimeFormatter.ofPattern("MM-dd HH:mm"))
+            "上次检查：$ts · $lastStatus"
+        }
+        if (tvUpdateStatus.text.toString() != statusText) tvUpdateStatus.text = statusText
+
+        // 已自动下载好、等待安装的新版本
+        val pending = Prefs.getUpdatePendingVersion(this)
+        if (pending.isEmpty()) {
+            if (tvUpdatePending.visibility != View.GONE) tvUpdatePending.visibility = View.GONE
+            return
+        }
+        if (!UpdateChecker.isNewer(pending, currentVersionName())) {
+            // 已经装上这个版本（或更新版本）了：清掉过期的待安装记录
+            Prefs.setUpdatePendingVersion(this, "")
+            tvUpdatePending.visibility = View.GONE
+            return
+        }
+        val apk = AppUpdater.updateFile(this)
+        if (apk.isFile) {
+            val t = "已下载新版本 v$pending，点此安装"
+            if (tvUpdatePending.text.toString() != t) tvUpdatePending.text = t
+            if (tvUpdatePending.visibility != View.VISIBLE) tvUpdatePending.visibility = View.VISIBLE
+        } else {
+            Prefs.setUpdatePendingVersion(this, "")
+            tvUpdatePending.visibility = View.GONE
+        }
+    }
+
     /** 手动检测兑换码更新：按配置的链接逐个拉取兑换码文件，把远端新增的码并入本地列表并刷新表格 */
     private fun manualCheckCodeSync() {
         if (checkingCodeSync) {
@@ -1085,7 +1311,7 @@ class MainActivity : Activity() {
         "0.0.0"
     }
 
-    /** 检测更新：后台请求源仓库 GitHub Releases API，与当前版本比较 */
+    /** 手动检测更新（「立即检查」/ 菜单「检测更新」）：后台请求源仓库 GitHub Releases API，与当前版本比较 */
     private fun checkForUpdate() {
         if (checkingUpdate) {
             toast("正在检查更新，请稍候…")
@@ -1093,30 +1319,24 @@ class MainActivity : Activity() {
         }
         checkingUpdate = true
         toast("正在检查更新…")
-        val current = currentVersionName()
         Thread({
-            var info: UpdateChecker.ReleaseInfo? = null
-            var err: String? = null
-            try {
-                info = UpdateChecker.fetchLatest()
-            } catch (e: Throwable) {
-                err = e.message ?: e.javaClass.simpleName
-            }
+            val res = UpdateCenter.check(this, "手动检测")
             runOnUiThread {
                 checkingUpdate = false
+                refreshUpdateInfo()
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                val latest = info
+                val latest = res.info
                 if (latest != null) {
-                    if (UpdateChecker.isNewer(latest.version, current)) {
-                        showUpdateAvailableDialog(latest, current)
+                    if (res.hasUpdate) {
+                        showUpdateAvailableDialog(latest, res.current)
                     } else {
-                        toast("已是最新版本 v$current")
+                        toast("已是最新版本 v${res.current}")
                     }
                 } else {
                     AlertDialog.Builder(this)
                         .setTitle("检查更新失败")
                         .setMessage(
-                            "无法从源仓库获取最新版本：${err ?: "未知错误"}\n\n" +
+                            "无法从源仓库获取最新版本：${res.error ?: "未知错误"}\n\n" +
                                 "请检查网络后重试，或前往 Releases 页面手动查看。"
                         )
                         .setPositiveButton("打开 Releases") { _, _ -> openExternalUrl(UpdateChecker.RELEASES_URL) }
@@ -1125,6 +1345,68 @@ class MainActivity : Activity() {
                 }
             }
         }, "js-update-check").start()
+    }
+
+    /**
+     * 启动助手时自动更新（需在软件更新卡里打开开关）：
+     *  - 每次打开助手只自动检查一次；静默检查，不弹「发现新版本」说明框
+     *  - 有新版本且可应用内下载 → 直接开始下载（进度弹窗）→ 下完调起系统安装器
+     *  - 已是最新 / 检查失败 → 不打扰，只更新卡片上的「上次检查」状态
+     */
+    private fun maybeAutoUpdateOnLaunch() {
+        if (autoUpdateChecked) return
+        if (!Prefs.isUpdateOnLaunch(this)) return
+        if (checkingUpdate || updatingDownload != null) return
+        // 正在跑兑换任务时先不打扰（下载/安装弹窗会挡住支付宝），等任务结束回到这里再自动检查
+        if (RedeemAccessibilityService.instance?.isBusy() == true) return
+        autoUpdateChecked = true
+        checkingUpdate = true
+        Thread({
+            val res = UpdateCenter.check(this, "启动时自动检查")
+            runOnUiThread {
+                checkingUpdate = false
+                refreshUpdateInfo()
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val latest = res.info
+                if (latest != null && res.hasUpdate) {
+                    val pendingVer = Prefs.getUpdatePendingVersion(this)
+                    val dest = AppUpdater.updateFile(this)
+                    if (pendingVer == latest.version && dest.isFile) {
+                        // 上次已经自动下载并通过校验，不重复下载，直接进入安装
+                        toast("新版本 ${latest.tagName} 已下载，准备安装…")
+                        installUpdateApk(dest)
+                    } else if (UpdateCenter.canInAppDownload(latest)) {
+                        toast("发现新版本 ${latest.tagName}，开始自动更新…")
+                        startUpdateDownload(latest)
+                    } else {
+                        showUpdateAvailableDialog(latest, res.current)
+                    }
+                }
+            }
+        }, "js-update-auto-check").start()
+    }
+
+    /** 从「新版本已下载」通知点进来：直接调起系统安装器安装已下载好的更新包；返回是否处理了该 Intent */
+    private fun handleUpdateInstallIntent(): Boolean {
+        val want = try {
+            intent?.getBooleanExtra(UpdateCenter.EXTRA_INSTALL_DOWNLOADED, false) == true
+        } catch (_: Throwable) {
+            false
+        }
+        if (!want) return false
+        try {
+            intent?.removeExtra(UpdateCenter.EXTRA_INSTALL_DOWNLOADED)
+        } catch (_: Throwable) {
+        }
+        val pendingVer = Prefs.getUpdatePendingVersion(this)
+        val apk = AppUpdater.updateFile(this)
+        if (pendingVer.isNotEmpty() && apk.isFile && UpdateChecker.isNewer(pendingVer, currentVersionName())) {
+            installUpdateApk(apk)
+        } else {
+            toast("更新包已不存在或已安装，请重新检查更新")
+            refreshUpdateInfo()
+        }
+        return true
     }
 
     /** 有新版本时的弹窗：版本号 + 排版后的 Release 更新说明（Markdown 轻量渲染），可应用内下载或去发布页 */
@@ -1137,8 +1419,7 @@ class MainActivity : Activity() {
         msg.append('\n')
         if (shownNotes.isNotEmpty()) msg.append(MarkdownLite.render(shownNotes))
         else msg.append("发现新版本，建议前往下载安装。")
-        val canInAppDownload = info.apkUrl.startsWith("http", ignoreCase = true) &&
-            info.apkUrl.endsWith(".apk", ignoreCase = true)
+        val canInAppDownload = UpdateCenter.canInAppDownload(info)
         val dlg = AlertDialog.Builder(this)
             .setTitle("发现新版本 ${info.tagName}")
             .setMessage(msg)
@@ -1159,6 +1440,10 @@ class MainActivity : Activity() {
     private fun startUpdateDownload(info: UpdateChecker.ReleaseInfo) {
         if (updatingDownload != null) {
             toast("正在下载更新，请稍候…")
+            return
+        }
+        if (!UpdateCenter.tryBeginDownload()) {
+            toast("已有更新包正在下载，请稍候…")
             return
         }
         val dest = AppUpdater.updateFile(this)
@@ -1214,6 +1499,8 @@ class MainActivity : Activity() {
                 }
             } catch (e: Throwable) {
                 err = e.message ?: e.javaClass.simpleName
+            } finally {
+                UpdateCenter.endDownload()
             }
             runOnUiThread {
                 if (updatingDownload !== handle) return@runOnUiThread
@@ -1227,8 +1514,13 @@ class MainActivity : Activity() {
                     return@runOnUiThread
                 }
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                if (err != null) showUpdateDownloadFailedDialog(info, err)
-                else installUpdateApk(dest)
+                if (err != null) {
+                    showUpdateDownloadFailedDialog(info, err)
+                } else {
+                    UpdateCenter.noteDownloaded(this, info)
+                    refreshUpdateInfo()
+                    installUpdateApk(dest)
+                }
             }
         }, "js-update-download").start()
     }
@@ -1410,7 +1702,7 @@ class MainActivity : Activity() {
             C_OK,
             "数据与联网",
             "· 配置、日志与兑换结果只保存在本机，不会上传。\n" +
-                "· 仅以下操作会联网：粘贴分享链接解析 AppID、「兑换码更新检测」（定时或手动拉取你配置的兑换码链接）、「检测更新」。\n" +
+                "· 仅以下操作会联网：粘贴分享链接解析 AppID、「兑换码更新检测」（定时或手动拉取你配置的兑换码链接）、「软件更新」（手动 / 定时 / 启动时自动检查并下载更新包）。\n" +
                 "· 请仅用于个人账号的日常领券，若触发安全验证请停止使用。"
         )
         addSection(
@@ -1947,6 +2239,10 @@ class MainActivity : Activity() {
             toast("兑换码更新检测时间格式应为「时:分:秒」，例如 23:55:00")
             return false
         }
+        if (Prefs.parseTime(etUpdateTime.text.toString().trim()) == null) {
+            toast("更新检查时间格式应为「时:分:秒」，例如 10:00:00")
+            return false
+        }
         // 不再内置默认链接：开着定时检测却一个链接都没配，不让保存（把开关退回已保存状态再提示去配置）
         if (swCodeSync.isChecked && Prefs.getCodeUrls(this).isEmpty()) {
             bindingUi = true
@@ -2013,10 +2309,15 @@ class MainActivity : Activity() {
         markCodesSynced()
         Prefs.setCodeSyncTimeText(this, etSyncTime.text.toString().trim())
         Prefs.setCodeSyncEnabled(this, swCodeSync.isChecked)
+        Prefs.setUpdateTimeText(this, etUpdateTime.text.toString().trim())
+        Prefs.setUpdateTimerEnabled(this, swUpdateTimer.isChecked)
+        Prefs.setUpdateOnLaunch(this, swUpdateOnLaunch.isChecked)
         DailyScheduler.schedule(this)
         CodeSyncScheduler.schedule(this)
+        UpdateScheduler.schedule(this)
         refreshNext()
         refreshSyncInfo()
+        refreshUpdateInfo()
         toast("已保存")
     }
 

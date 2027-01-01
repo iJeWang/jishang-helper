@@ -70,6 +70,9 @@ class FloatingBallService : Service() {
     private lateinit var btnStop: TextView
     private lateinit var btnDump: TextView
 
+    /** 最近任务被划掉时还有兑换任务在跑：等任务结束（停止/完成）后自动收起悬浮球，不留到桌面上 */
+    private var taskRemovedWhileBusy = false
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -85,6 +88,20 @@ class FloatingBallService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * 用户从最近任务里把助手划掉：
+     *  - 当前没有在跑兑换任务 → 悬浮球一起收掉，不留在桌面上（主界面按返回退出时由 MainActivity.onDestroy 停服务）
+     *  - 正在跑/已暂停的任务需要悬浮球继续控制 → 先留着，任务结束后的 syncState 里再自动收起
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (RedeemAccessibilityService.instance?.isBusy() == true) {
+            taskRemovedWhileBusy = true
+        } else {
+            stopSelf()
+        }
+    }
+
     override fun onDestroy() {
         if (instance === this) instance = null
         try {
@@ -92,6 +109,10 @@ class FloatingBallService : Service() {
         } catch (_: Throwable) {
         }
         windowParams = null
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+        }
         super.onDestroy()
     }
 
@@ -391,6 +412,10 @@ class FloatingBallService : Service() {
             btnPause.visibility = if (running && !paused) View.VISIBLE else View.GONE
             btnResume.visibility = if (running && paused) View.VISIBLE else View.GONE
             btnStop.visibility = if (running) View.VISIBLE else View.GONE
+            if (taskRemovedWhileBusy && !running) {
+                taskRemovedWhileBusy = false
+                stopSelf()
+            }
         }
     }
 

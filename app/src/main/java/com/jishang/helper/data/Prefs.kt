@@ -16,6 +16,14 @@ object Prefs {
     private const val K_CODE_SYNC_NEXT = "code_sync_next"
     private const val K_CODE_SYNC_LAST_AT = "code_sync_last_at"
     private const val K_CODE_SYNC_LAST_STATUS = "code_sync_last_status"
+    // ---------- 软件更新（手动 / 每天定时 / 启动助手时自动更新） ----------
+    private const val K_UPDATE_TIMER_ENABLED = "update_timer_enabled"
+    private const val K_UPDATE_TIME = "update_time"
+    private const val K_UPDATE_NEXT = "update_next"
+    private const val K_UPDATE_ON_LAUNCH = "update_on_launch"
+    private const val K_UPDATE_LAST_AT = "update_last_at"
+    private const val K_UPDATE_LAST_STATUS = "update_last_status"
+    private const val K_UPDATE_PENDING_VERSION = "update_pending_version"
     private const val K_APP_ID = "mini_app_id"
     private const val K_TIME = "daily_time"
     private const val K_ENABLED = "daily_enabled"
@@ -118,6 +126,46 @@ object Prefs {
 
     fun setCodeSyncLast(ctx: Context, at: Long, status: String) =
         sp(ctx).edit().putLong(K_CODE_SYNC_LAST_AT, at).putString(K_CODE_SYNC_LAST_STATUS, status).apply()
+
+    // ---------- 软件更新（检查更新：手动 / 每天定时 / 启动助手时自动更新） ----------
+    /** 每天定时检查软件更新 */
+    fun isUpdateTimerEnabled(ctx: Context): Boolean = sp(ctx).getBoolean(K_UPDATE_TIMER_ENABLED, false)
+
+    fun setUpdateTimerEnabled(ctx: Context, value: Boolean) =
+        sp(ctx).edit().putBoolean(K_UPDATE_TIMER_ENABLED, value).apply()
+
+    /** 启动助手（打开主界面）时自动检查并下载更新 */
+    fun isUpdateOnLaunch(ctx: Context): Boolean = sp(ctx).getBoolean(K_UPDATE_ON_LAUNCH, false)
+
+    fun setUpdateOnLaunch(ctx: Context, value: Boolean) =
+        sp(ctx).edit().putBoolean(K_UPDATE_ON_LAUNCH, value).apply()
+
+    /** 每天定时检查更新的时间，默认 10:00:00 */
+    fun getUpdateTimeText(ctx: Context): String = sp(ctx).getString(K_UPDATE_TIME, "10:00:00") ?: "10:00:00"
+
+    fun setUpdateTimeText(ctx: Context, value: String) =
+        sp(ctx).edit().putString(K_UPDATE_TIME, value).apply()
+
+    fun getUpdateTime(ctx: Context): Triple<Int, Int, Int> = parseTime(getUpdateTimeText(ctx)) ?: Triple(10, 0, 0)
+
+    fun getUpdateNext(ctx: Context): Long = sp(ctx).getLong(K_UPDATE_NEXT, 0L)
+
+    fun setUpdateNext(ctx: Context, value: Long) =
+        sp(ctx).edit().putLong(K_UPDATE_NEXT, value).apply()
+
+    fun getUpdateLastAt(ctx: Context): Long = sp(ctx).getLong(K_UPDATE_LAST_AT, 0L)
+
+    fun getUpdateLastStatus(ctx: Context): String = sp(ctx).getString(K_UPDATE_LAST_STATUS, "") ?: ""
+
+    fun setUpdateLast(ctx: Context, at: Long, status: String) =
+        sp(ctx).edit().putLong(K_UPDATE_LAST_AT, at).putString(K_UPDATE_LAST_STATUS, status).apply()
+
+    /** 已自动下载并通过校验、等待安装的新版本号；空串表示没有 */
+    fun getUpdatePendingVersion(ctx: Context): String =
+        sp(ctx).getString(K_UPDATE_PENDING_VERSION, "") ?: ""
+
+    fun setUpdatePendingVersion(ctx: Context, value: String) =
+        sp(ctx).edit().putString(K_UPDATE_PENDING_VERSION, value).apply()
 
     // ---------- 小程序 AppID ----------
     /**
